@@ -1,0 +1,198 @@
+"""HTTP integration tests for the same-origin `/inbox` server."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from t3_orch.config import Config
+from t3_orch.inbox_server import InboxServer
+from t3_orch.store import OrchestratorStore
+
+
+class _FakeAdapter:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+        self.started: list[tuple[str, str, str | None]] = []
+
+    def status(self) -> dict:
+        return {"service": {"installed": True}, "connect": {"enabled": False}, "lan": {"enabled": False}}
+
+    def list_all_threads(self, projects: list[dict]) -> tuple[list[dict], list[dict]]:
+        return (
+            [
+                {
+                    "threadId": "aaaa1111-0000-0000-0000-000000000001",
+                    "projectId": "p1",
+                    "title": "Orchestrator Root",
+                    "link": "https://app.t3.codes/threads/env/aaaa1111",
+                    "status": "running",
+                    "model": "gemini-pro-orchestrator-neon",
+                    "parentThreadId": None,
+                    "updatedAt": "2026-12-02T08:00:00Z",
+                    "_projectName": "demo",
+                    "_projectPath": projects[0]["path"] if projects else "",
+                }
+            ],
+            [],
+        )
+
+    def build_thread_tree(self, threads: list[dict]) -> list[dict]:
+        return [{"thread": t, "children": []} for t in threads]
+
+    def find_native_pending_threads(self, threads: list[dict]) -> list[dict]:
+        return []
+
+    def show_thread(self, thread_id: str, messages: int = 10) -> dict:
+        return {
+            "thread": {
+                "threadId": thread_id,
+                "title": "Orchestrator Root",
+                "status": "running",
+                "branch": "main",
+                "pendingRequestCount": 0,
+                "link": f"https://app.t3.codes/threads/env/{thread_id[:8]}",
+            },
+            "messages": [{"role": "assistant", "text": "Working on tasks"}],
+        }
+
+    def send_message(self, thread_id: str, message: str, wait: bool = False) -> dict:
+        self.sent.append((thread_id, message))
+        return {"ok": True}
+
+    def start_thread(self, project: str, message: str, title: str | None = None, **kwargs) -> dict:
+        self.started.append((project, message, title))
+        return {"threadId": "dddd4444-0000-0000-0000-000000000004"}
+
+
+class TestInboxServer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.proj_dir = self.tmp_path / "demo"
+        self.proj_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg = Config(
+            t3_web_base_url="https://t3.example.com",
+            projects=[{"name": "demo", "path": str(self.proj_dir)}],
+        )
+        self.store = OrchestratorStore(db_path=self.tmp_path / "orchestrator.db", config=self.cfg)
+        self.adapter = _FakeAdapter()
+        self.server = InboxServer(
+            ("127.0.0.1", 0),
+            config=self.cfg,
+            store=self.store,
+            adapter=self.adapter,  # type: ignore[arg-type]
+            token="secret-token-123",
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.tmp.cleanup()
+
+    def _req(self, path: str, method: str = "GET", body: dict | None = None, headers: dict | None = None) -> tuple[int, dict, str]:
+        url = f"http://127.0.0.1:{self.port}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req_headers = dict(headers or {})
+        if data is not None:
+            req_headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, dict(resp.headers), resp.read().decode("utf-8")
+        except urllib.error.HTTPError as err:
+            return err.code, dict(err.headers), err.read().decode("utf-8")
+
+    def test_html_routes_auth_and_escalation_flow(self) -> None:
+        # Both / and /inbox serve HTML shell
+        st1, _, html1 = self._req("/")
+        st2, _, html2 = self._req("/inbox")
+        self.assertEqual(st1, 200)
+        self.assertEqual(st2, 200)
+        self.assertIn("T3 Orchestrator", html1)
+        self.assertIn("T3 Orchestrator", html2)
+
+        # Health endpoint open without auth
+        st_h, _, raw_h = self._req("/inbox/api/health")
+        self.assertEqual(st_h, 200)
+        self.assertTrue(json.loads(raw_h)["authRequired"])
+
+        # Protected endpoint rejects missing token
+        st_unauth, _, _ = self._req("/inbox/api/overview")
+        self.assertEqual(st_unauth, 401)
+
+        # Auth login returns Set-Cookie
+        st_auth, hdrs, _ = self._req("/inbox/api/auth", method="POST", body={"token": "secret-token-123"})
+        self.assertEqual(st_auth, 200)
+        cookie_val = hdrs.get("Set-Cookie", "").split(";")[0]
+        self.assertIn("t3_orch_token=secret-token-123", cookie_val)
+
+        # Create escalation and fetch via Bearer token & subpath /inbox/api/overview
+        self.store.create_escalation(
+            project_path=str(self.proj_dir),
+            title="Need DB index confirmation",
+            summary="Adding unique index on users.email",
+            options=[{"key": "A", "label": "Pre-dedupe first"}, {"key": "B", "label": "Abort"}],
+            recommended="A",
+            risk_level="high",
+            thread_id="aaaa1111-0000-0000-0000-000000000001",
+        )
+
+        st_ov, _, raw_ov = self._req(
+            "/inbox/api/overview",
+            headers={"Authorization": "Bearer secret-token-123"},
+        )
+        self.assertEqual(st_ov, 200)
+        ov = json.loads(raw_ov)
+        self.assertEqual(len(ov["escalations"]), 1)
+        self.assertEqual(ov["threads"][0]["webLink"], "https://t3.example.com/threads/env/aaaa1111")
+
+        # Resolve escalation via cookie auth
+        st_res, _, raw_res = self._req(
+            "/inbox/api/escalations/esc-0001/resolve",
+            method="POST",
+            body={"choice": "A", "note": "Dedupe safely", "sendToThread": True},
+            headers={"Cookie": cookie_val},
+        )
+        self.assertEqual(st_res, 200)
+        res_data = json.loads(raw_res)
+        self.assertTrue(res_data["sentToThread"])
+        self.assertEqual(len(self.adapter.sent), 1)
+        self.assertIn("Dedupe safely", self.adapter.sent[0][1])
+
+        # Direct thread send & start
+        st_send, _, _ = self._req(
+            "/api/threads/aaaa1111-0000-0000-0000-000000000001/send",
+            method="POST",
+            body={"message": "Check status"},
+            headers={"Authorization": "Bearer secret-token-123"},
+        )
+        self.assertEqual(st_send, 200)
+        self.assertEqual(len(self.adapter.sent), 2)
+
+        st_start, _, raw_start = self._req(
+            "/inbox/api/threads/start",
+            method="POST",
+            body={"project": "demo", "goal": "Add metrics", "orchestrator": True},
+            headers={"Authorization": "Bearer secret-token-123"},
+        )
+        self.assertEqual(st_start, 200)
+        self.assertEqual(json.loads(raw_start)["result"]["threadId"][:8], "dddd4444")
+
+
+if __name__ == "__main__":
+    unittest.main()

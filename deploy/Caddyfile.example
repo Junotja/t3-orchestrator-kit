@@ -1,0 +1,32 @@
+# Caddy v2 Same-Origin Reverse Proxy Example for T3 Code + /inbox
+#
+# Routes:
+#   https://t3.example.com/inbox*  ->  t3ctl inbox (127.0.0.1:3774)
+#   https://t3.example.com/*       ->  official T3 Code server (127.0.0.1:3773)
+#
+# Generate password hash with:
+#   caddy hash-password --plaintext 'your-strong-password'
+
+t3.example.com {
+    encode gzip zstd
+
+    # Strong perimeter authentication for all routes (HTTP + WebSocket)
+    basic_auth {
+        admin $2a$14$REPLACE_WITH_CADDY_HASH_PASSWORD_OUTPUT
+    }
+
+    # Same-origin /inbox approval workbench (no T3 Code fork required)
+    handle /inbox* {
+        reverse_proxy 127.0.0.1:3774
+    }
+
+    # Official T3 Code server (Web UI + WebSocket streaming)
+    handle {
+        reverse_proxy 127.0.0.1:3773 {
+            transport http {
+                read_timeout 1h
+                write_timeout 1h
+            }
+        }
+    }
+}

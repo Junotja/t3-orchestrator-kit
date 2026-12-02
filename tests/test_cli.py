@@ -1,0 +1,219 @@
+"""End-to-end CLI tests for `bin/t3ctl` including narrow-screen formatting."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN_CLI = ROOT / "bin" / "t3ctl"
+if str(ROOT) not in sys.path if "sys" in globals() else False:
+    pass
+import sys
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from t3_orch.store import OrchestratorStore
+
+
+MOCK_T3_CLI = """#!/usr/bin/env python3
+import json, os, sys
+
+log_file = os.environ.get("MOCK_T3_LOG", "")
+args = sys.argv[1:]
+stdin_data = sys.stdin.read() if not sys.stdin.isatty() else ""
+if log_file:
+    with open(log_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"args": args, "stdin": stdin_data}) + "\\n")
+
+if args[:1] == ["status"]:
+    print(json.dumps({
+        "service": {"supported": True, "installed": False, "installedVersion": None, "otherBaseDir": None},
+        "connect": {"enabled": False, "revoked": False},
+        "lan": {"enabled": False, "inheritedDefault": False, "hostOverride": None},
+    }))
+    sys.exit(0)
+
+if args[:2] == ["thread", "list"]:
+    print(json.dumps([
+        {
+            "threadId": "aaaa1111-0000-0000-0000-000000000001",
+            "projectId": "proj-1",
+            "title": "统筹主线程：重构系统认证模块与测试用例",
+            "link": "https://app.t3.codes/threads/env/aaaa1111",
+            "status": "running",
+            "model": "gemini-pro-orchestrator-neon",
+            "parentThreadId": None,
+            "relationshipToParent": None,
+            "updatedAt": "2026-12-02T08:10:00Z",
+        },
+        {
+            "threadId": "bbbb2222-0000-0000-0000-000000000002",
+            "projectId": "proj-1",
+            "title": "Subagent: Migrate OAuth callback handler",
+            "link": "https://app.t3.codes/threads/env/bbbb2222",
+            "status": "waiting",
+            "model": "gpt-5-codex",
+            "parentThreadId": "aaaa1111-0000-0000-0000-000000000001",
+            "relationshipToParent": "delegate",
+            "updatedAt": "2026-12-02T08:09:00Z",
+        },
+    ]))
+    sys.exit(0)
+
+if args[:2] == ["thread", "show"]:
+    tid = [x for x in args[2:] if not x.startswith("--") and not x.isdigit()][0]
+    code_lines = "\\n".join(f"line_{i} = {i}" for i in range(10))
+    print(json.dumps({
+        "thread": {
+            "threadId": tid,
+            "projectId": "proj-1",
+            "title": "统筹主线程",
+            "status": "waiting" if tid.startswith("bbbb") else "running",
+            "model": "gemini-pro-orchestrator-neon",
+            "branch": "feat/auth",
+            "worktreePath": "/tmp/wt-auth",
+            "pendingRequestCount": 1 if tid.startswith("bbbb") else 0,
+            "itemCount": 2,
+            "link": f"https://app.t3.codes/threads/env/{tid[:8]}",
+        },
+        "messages": [
+            {"role": "user", "runId": "r1", "text": "Start task"},
+            {"role": "assistant", "runId": "r1", "text": f"Summary\\n```python\\n{code_lines}\\n```\\nDone"},
+        ],
+    }))
+    sys.exit(0)
+
+if args[:2] == ["thread", "start"]:
+    print(json.dumps({"threadId": "cccc3333-0000-0000-0000-000000000003", "status": "running"}))
+    sys.exit(0)
+
+if args[:2] == ["thread", "send"]:
+    print(json.dumps({"threadId": args[-2], "ok": True}))
+    sys.exit(0)
+
+sys.exit(2)
+"""
+
+
+class TestCLI(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.home_dir = self.tmp_path / "orch-home"
+        self.proj_dir = self.tmp_path / "demo-proj"
+        self.proj_dir.mkdir(parents=True, exist_ok=True)
+        self.mock_t3 = self.tmp_path / "t3"
+        self.mock_t3.write_text(MOCK_T3_CLI, encoding="utf-8")
+        self.mock_t3.chmod(self.mock_t3.stat().st_mode | stat.S_IXUSR)
+        self.log_file = self.tmp_path / "t3-calls.jsonl"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_cli(self, *args: str, columns: int = 45) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["T3_ORCH_HOME"] = str(self.home_dir)
+        env["T3_BIN"] = str(self.mock_t3)
+        env["MOCK_T3_LOG"] = str(self.log_file)
+        env["BD_BIN"] = "/nonexistent/bd"
+        env["COLUMNS"] = str(columns)
+        return subprocess.run(
+            [str(BIN_CLI), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+
+    def test_full_cli_lifecycle_and_mobile_width(self) -> None:
+        init_res = self._run_cli("init-project", str(self.proj_dir), "--name", "demo")
+        self.assertEqual(init_res.returncode, 0, msg=init_res.stderr)
+        self.assertTrue((self.proj_dir / ".orchestrator" / "POLICY.md").is_file())
+        self.assertTrue((self.proj_dir / ".orchestrator" / "WORKFLOW.md").is_file())
+        self.assertTrue((self.proj_dir / ".orchestrator" / "decisions.md").is_file())
+
+        proj_ls = self._run_cli("project", "ls")
+        self.assertEqual(proj_ls.returncode, 0)
+        self.assertIn("demo", proj_ls.stdout)
+
+        # Create a pending Tier-2 escalation directly in store
+        store = OrchestratorStore(db_path=self.home_dir / "orchestrator.db")
+        store.create_escalation(
+            project_path=str(self.proj_dir),
+            title="Approve prod webhook migration?",
+            summary="Changes webhook signature header.",
+            options=[{"key": "A", "label": "Dual headers"}, {"key": "B", "label": "Replace header"}],
+            recommended="A",
+            risk_level="high",
+            thread_id="aaaa1111-0000-0000-0000-000000000001",
+        )
+
+        ls_res = self._run_cli("ls", "--all", columns=45)
+        self.assertEqual(ls_res.returncode, 0, msg=ls_res.stderr)
+        self.assertIn("aaaa11", ls_res.stdout)
+        self.assertIn("(!)", ls_res.stdout)
+
+        tree_res = self._run_cli("tree", "--all", columns=45)
+        self.assertEqual(tree_res.returncode, 0)
+        self.assertIn("└─", tree_res.stdout)
+
+        show_compact = self._run_cli("show", "aaaa11")
+        self.assertEqual(show_compact.returncode, 0)
+        self.assertIn("[code block: 10 lines — use --raw]", show_compact.stdout)
+
+        show_raw = self._run_cli("show", "aaaa11", "--raw")
+        self.assertEqual(show_raw.returncode, 0)
+        self.assertIn("line_9 = 9", show_raw.stdout)
+
+        pend_res = self._run_cli("pending")
+        self.assertEqual(pend_res.returncode, 0, msg=pend_res.stderr)
+        self.assertIn("esc-0001", pend_res.stdout)
+        self.assertIn("pendingReq=1", pend_res.stdout)
+
+        # Resolve escalation via reply -> writes decisions.md and calls `t3 thread send`
+        reply_res = self._run_cli("reply", "esc-0001", "A", "--note", "Keep legacy header 30d")
+        self.assertEqual(reply_res.returncode, 0, msg=reply_res.stderr)
+        self.assertIn("Resolved esc-0001", reply_res.stdout)
+        self.assertIn("Resumed thread aaaa1111", reply_res.stdout)
+
+        dec_md = (self.proj_dir / ".orchestrator" / "decisions.md").read_text(encoding="utf-8")
+        self.assertIn("Keep legacy header 30d", dec_md)
+
+        decs_cli = self._run_cli("decisions")
+        self.assertEqual(decs_cli.returncode, 0)
+        self.assertIn("dec-0001", decs_cli.stdout)
+
+        # Launch a new orchestrator thread
+        run_res = self._run_cli("run", "Build metrics exporter", "--project", "demo")
+        self.assertEqual(run_res.returncode, 0, msg=run_res.stderr)
+        self.assertIn("cccc3333", run_res.stdout)
+
+        calls = [json.loads(ln) for ln in self.log_file.read_text(encoding="utf-8").splitlines()]
+        send_calls = [c for c in calls if c["args"][:2] == ["thread", "send"]]
+        self.assertEqual(len(send_calls), 1)
+        self.assertIn("esc-0001", send_calls[0]["stdin"])
+
+        start_calls = [c for c in calls if c["args"][:2] == ["thread", "start"]]
+        self.assertEqual(len(start_calls), 1)
+        self.assertIn("You are the **Orchestrator**", start_calls[0]["stdin"])
+
+        watch_res = self._run_cli("watch", "aaaa11", "--interval", "0.2", "--max-ticks", "2")
+        self.assertEqual(watch_res.returncode, 0, msg=watch_res.stderr)
+        self.assertIn("[watch] aaaa1111", watch_res.stdout)
+
+        doc_res = self._run_cli("doctor")
+        self.assertEqual(doc_res.returncode, 0, msg=doc_res.stderr)
+        self.assertIn("[PASS] t3_binary", doc_res.stdout)
+        self.assertIn("[PASS] t3_thread_show_schema", doc_res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

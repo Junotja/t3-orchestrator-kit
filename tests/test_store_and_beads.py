@@ -1,0 +1,190 @@
+"""Tests for OrchestratorStore (SQLite + decisions.md) and BeadsAdapter."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from t3_orch.beads_adapter import BeadsAdapter
+from t3_orch.config import Config
+from t3_orch.store import OrchestratorStore, StoreError
+
+
+MOCK_BD_SCRIPT = """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[:1] == ["init"]:
+    Path(".beads").mkdir(exist_ok=True)
+    print("Initialized .beads")
+    sys.exit(0)
+if args[:1] == ["ready"]:
+    print(json.dumps([{"id": "bd-10", "status": "open", "title": "Wire OAuth"}]))
+    sys.exit(0)
+if args[:1] == ["list"]:
+    print(json.dumps([
+        {"id": "bd-10", "status": "open", "title": "Wire OAuth"},
+        {"id": "bd-11", "status": "blocked", "title": "Add E2E"},
+    ]))
+    sys.exit(0)
+if args[:1] == ["show"]:
+    print(json.dumps({"id": args[1], "status": "open", "title": "Wire OAuth"}))
+    sys.exit(0)
+sys.exit(1)
+"""
+
+
+class TestStoreAndBeads(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.proj_dir = self.tmp_path / "proj"
+        self.proj_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.tmp_path / "orchestrator.db"
+        self.hook_log = self.tmp_path / "hook.json"
+        cfg = Config(
+            projects=[{"name": "proj", "path": str(self.proj_dir)}],
+            hooks={"on_escalate_cmd": f"cat > {self.hook_log}"},
+        )
+        self.store = OrchestratorStore(db_path=self.db_path, config=cfg)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_escalation_dedup_hook_resolve_and_markdown_sync(self) -> None:
+        res1 = self.store.create_escalation(
+            project_path=str(self.proj_dir),
+            title="Switch JWT signing algorithm?",
+            summary="Legacy clients may fail if switching RS256 -> EdDSA immediately.",
+            options=[
+                {"key": "A", "label": "Dual-verify RS256 + EdDSA", "detail": "Safe migration"},
+                {"key": "B", "label": "Hard switch to EdDSA", "detail": "Breaks old tokens"},
+            ],
+            recommended="A",
+            risk_level="high",
+            thread_id="1111aaaa-0000-0000-0000-000000000001",
+            beads_id="bd-10",
+        )
+        self.assertTrue(res1["created"])
+        esc_id = res1["escalation"]["id"]
+        self.assertEqual(esc_id, "esc-0001")
+        self.assertTrue(self.hook_log.is_file())
+        hook_data = json.loads(self.hook_log.read_text(encoding="utf-8"))
+        self.assertEqual(hook_data["id"], "esc-0001")
+
+        # Deduplication for identical pending (thread_id, title, project_path)
+        res2 = self.store.create_escalation(
+            project_path=str(self.proj_dir),
+            title="Switch JWT signing algorithm?",
+            summary="Updated summary",
+            options=[{"key": "A", "label": "Dual-verify"}],
+            recommended="A",
+            risk_level="high",
+            thread_id="1111aaaa-0000-0000-0000-000000000001",
+        )
+        self.assertFalse(res2["created"])
+        self.assertEqual(res2["escalation"]["id"], "esc-0001")
+        self.assertEqual(res2["escalation"]["summary"], "Updated summary")
+
+        # Short numeric ref lookup
+        fetched = self.store.get_escalation("1")
+        self.assertIsNotNone(fetched)
+        self.assertEqual(fetched["id"], "esc-0001")
+
+        # Resolve escalation -> records tier2_human decision & appends .orchestrator/decisions.md
+        resolved = self.store.resolve_escalation("esc-0001", choice="A", note="Keep backward compat", resolved_by="cli")
+        self.assertEqual(resolved["escalation"]["status"], "resolved")
+        self.assertEqual(resolved["decision"]["tier"], "tier2_human")
+
+        # Resolving again fails cleanly
+        with self.assertRaises(StoreError):
+            self.store.resolve_escalation("esc-0001", choice="B")
+
+        # Tier-1 decision recording
+        dec1 = self.store.record_decision(
+            project_path=str(self.proj_dir),
+            topic="Token TTL",
+            choice="Keep 15m access token",
+            rationale="Matches existing security spec",
+            thread_id="1111aaaa-0000-0000-0000-000000000001",
+        )
+        self.assertEqual(dec1["tier"], "tier1_auto")
+
+        decisions_md = (self.proj_dir / ".orchestrator" / "decisions.md").read_text(encoding="utf-8")
+        self.assertIn("Tier-2 Human Approval", decisions_md)
+        self.assertIn("Tier-1 Orchestrator", decisions_md)
+        self.assertIn("Keep backward compat", decisions_md)
+        self.assertIn("Keep 15m access token", decisions_md)
+
+    def test_dismiss_and_concurrent_writes(self) -> None:
+        r = self.store.create_escalation(
+            project_path=str(self.proj_dir),
+            title="Temp question",
+            summary="No longer relevant",
+        )
+        dismissed = self.store.dismiss_escalation(r["escalation"]["id"], reason="Superseded")
+        self.assertEqual(dismissed["status"], "dismissed")
+
+        errors: list[Exception] = []
+
+        def worker(idx: int) -> None:
+            try:
+                self.store.record_decision(
+                    project_path=str(self.proj_dir),
+                    topic=f"Concurrent topic {idx}",
+                    choice=f"Option {idx}",
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        all_decs = self.store.list_decisions(project_path=str(self.proj_dir), limit=20)
+        self.assertEqual(len(all_decs), 8)
+
+    def test_beads_adapter_fallback_and_mock_bd(self) -> None:
+        missing_bd = BeadsAdapter(bd_bin="/nonexistent/bd-binary")
+        self.assertFalse(missing_bd.is_available())
+        res_missing = missing_bd.ready(str(self.proj_dir))
+        self.assertFalse(res_missing["available"])
+        self.assertEqual(res_missing["items"], [])
+        self.assertIn("brew install beads", res_missing["hint"])
+
+        mock_bd = self.tmp_path / "bd"
+        mock_bd.write_text(MOCK_BD_SCRIPT, encoding="utf-8")
+        mock_bd.chmod(mock_bd.stat().st_mode | stat.S_IXUSR)
+
+        bd = BeadsAdapter(bd_bin=str(mock_bd))
+        self.assertTrue(bd.is_available())
+        self.assertFalse(bd.is_initialized(str(self.proj_dir)))
+
+        init_res = bd.init_project(str(self.proj_dir))
+        self.assertEqual(init_res["error"], "")
+        self.assertTrue(bd.is_initialized(str(self.proj_dir)))
+
+        ready_res = bd.ready(str(self.proj_dir))
+        self.assertEqual(len(ready_res["items"]), 1)
+        self.assertEqual(ready_res["items"][0]["id"], "bd-10")
+
+        list_res = bd.list_issues(str(self.proj_dir))
+        self.assertEqual(len(list_res["items"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
