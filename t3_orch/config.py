@@ -16,6 +16,127 @@ DEFAULT_T3_BIN = "t3"
 DEFAULT_T3_WEB_PORT = 3773
 DEFAULT_INBOX_HOST = "127.0.0.1"
 DEFAULT_INBOX_PORT = 3774
+VALID_WORKER_MODES = ("project_default", "explicit", "inherit")
+
+
+def default_orchestrator_model() -> dict[str, Any]:
+    """Return an empty orchestrator model selection."""
+    return {"provider": "", "model": "", "options": []}
+
+
+def default_worker_model() -> dict[str, Any]:
+    """Return default worker model policy (follow T3 project default)."""
+    return {"mode": "project_default", "provider": "", "model": "", "options": []}
+
+
+def parse_option_strings(raw: Any) -> list[str]:
+    """Normalize options from list/dict/CSV string into deduplicated ['k=v', ...] list."""
+    items: list[str] = []
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            key = str(k).strip()
+            if not key:
+                continue
+            if isinstance(v, bool):
+                val = "true" if v else "false"
+            else:
+                val = str(v).strip()
+            items.append(f"{key}={val}")
+    elif isinstance(raw, str):
+        for part in re.split(r"[\n,]+", raw):
+            cleaned = part.strip()
+            if cleaned:
+                items.append(cleaned)
+    elif isinstance(raw, (list, tuple)):
+        for entry in raw:
+            cleaned = str(entry).strip()
+            if cleaned:
+                items.append(cleaned)
+    else:
+        raise ValueError(f"Unsupported options format: {type(raw).__name__}")
+
+    dedup: dict[str, str] = {}
+    for opt in items:
+        key, sep, val = opt.partition("=")
+        k_clean = key.strip()
+        v_clean = val.strip()
+        if not sep or not k_clean or not v_clean:
+            raise ValueError(f"Option must be formatted as key=value, got: '{opt}'")
+        dedup[k_clean] = f"{k_clean}={v_clean}"
+    return list(dedup.values())
+
+
+def options_list_to_dict(options: list[str]) -> dict[str, Any]:
+    """Convert ['k=v', ...] into a typed JSON dict (booleans parsed, others string)."""
+    result: dict[str, Any] = {}
+    for opt in options:
+        key, sep, val = str(opt).partition("=")
+        k_clean = key.strip()
+        v_clean = val.strip()
+        if not sep or not k_clean:
+            continue
+        low = v_clean.lower()
+        if low == "true":
+            result[k_clean] = True
+        elif low == "false":
+            result[k_clean] = False
+        else:
+            result[k_clean] = v_clean
+    return result
+
+
+def validate_model_spec(
+    provider: str,
+    model: str,
+    options: list[str],
+    *,
+    label: str = "model",
+) -> None:
+    """Validate T3 CLI / delegate_task model pairing constraints."""
+    prov = provider.strip()
+    mod = model.strip()
+    for opt in options:
+        key, sep, val = str(opt).partition("=")
+        if not sep or not key.strip() or not val.strip():
+            raise ValueError(f"{label}: invalid option '{opt}', expected key=value")
+    if prov and not mod:
+        raise ValueError(f"{label}: provider '{prov}' requires a model")
+    if options and (not prov or not mod):
+        raise ValueError(f"{label}: options require both provider and model")
+
+
+def normalize_orchestrator_model(raw: Any) -> dict[str, Any]:
+    """Normalize and validate an orchestrator_model configuration block."""
+    if raw is None:
+        return default_orchestrator_model()
+    if not isinstance(raw, dict):
+        raise ValueError("orchestrator_model must be an object")
+    provider = str(raw.get("provider") or "").strip()
+    model = str(raw.get("model") or "").strip()
+    options = parse_option_strings(raw.get("options"))
+    validate_model_spec(provider, model, options, label="orchestrator_model")
+    return {"provider": provider, "model": model, "options": options}
+
+
+def normalize_worker_model(raw: Any) -> dict[str, Any]:
+    """Normalize and validate a worker_model configuration block."""
+    if raw is None:
+        return default_worker_model()
+    if not isinstance(raw, dict):
+        raise ValueError("worker_model must be an object")
+    mode = str(raw.get("mode") or "project_default").strip()
+    if mode not in VALID_WORKER_MODES:
+        raise ValueError(f"worker_model.mode must be one of {VALID_WORKER_MODES}, got '{mode}'")
+    provider = str(raw.get("provider") or "").strip()
+    model = str(raw.get("model") or "").strip()
+    options = parse_option_strings(raw.get("options"))
+    if mode == "explicit" and (not provider or not model):
+        raise ValueError("worker_model: explicit mode requires both provider and model")
+    if provider or model or options:
+        validate_model_spec(provider, model, options, label="worker_model")
+    return {"mode": mode, "provider": provider, "model": model, "options": options}
 
 
 def has_path_separator(value: str) -> bool:
@@ -83,6 +204,8 @@ class Config:
     t3_base_dir: str = ""
     t3_web_base_url: str = ""
     t3_web_port: int = DEFAULT_T3_WEB_PORT
+    orchestrator_model: dict[str, Any] = field(default_factory=default_orchestrator_model)
+    worker_model: dict[str, Any] = field(default_factory=default_worker_model)
     projects: list[dict[str, str]] = field(default_factory=list)
     inbox_host: str = DEFAULT_INBOX_HOST
     inbox_port: int = DEFAULT_INBOX_PORT
@@ -120,11 +243,16 @@ class Config:
         except (TypeError, ValueError):
             t3_web_port = DEFAULT_T3_WEB_PORT
 
+        orch_model = normalize_orchestrator_model(data.get("orchestrator_model"))
+        wrk_model = normalize_worker_model(data.get("worker_model"))
+
         return cls(
             t3_bin=str(data.get("t3_bin") or DEFAULT_T3_BIN),
             t3_base_dir=str(data.get("t3_base_dir") or ""),
             t3_web_base_url=str(data.get("t3_web_base_url") or ""),
             t3_web_port=t3_web_port,
+            orchestrator_model=orch_model,
+            worker_model=wrk_model,
             projects=projects,
             inbox_host=str(data.get("inbox_host") or DEFAULT_INBOX_HOST),
             inbox_port=port,
@@ -138,6 +266,8 @@ class Config:
             "t3_base_dir": self.t3_base_dir,
             "t3_web_base_url": self.t3_web_base_url,
             "t3_web_port": self.t3_web_port,
+            "orchestrator_model": copy.deepcopy(self.orchestrator_model),
+            "worker_model": copy.deepcopy(self.worker_model),
             "projects": copy.deepcopy(self.projects),
             "inbox_host": self.inbox_host,
             "inbox_port": self.inbox_port,
@@ -172,12 +302,9 @@ def load_config(config_path: Path | None = None) -> Config:
     return Config.from_dict(data)
 
 
-def save_config(cfg: Config, config_path: Path | None = None) -> Path:
-    """Atomically write config.json to disk."""
-    path = config_path or get_config_path()
+def _atomic_write_text(path: Path, payload: str, prefix: str = ".tmp-") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=str(path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
@@ -187,6 +314,129 @@ def save_config(cfg: Config, config_path: Path | None = None) -> Path:
             os.unlink(tmp_name)
         raise
     return path
+
+
+def save_config(cfg: Config, config_path: Path | None = None) -> Path:
+    """Atomically write config.json to disk."""
+    path = config_path or get_config_path()
+    payload = json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False) + "\n"
+    return _atomic_write_text(path, payload, prefix=".config-")
+
+
+def get_project_models_path(project_path: str) -> Path:
+    """Return `<project>/.orchestrator/models.json`."""
+    return Path(normalize_project_path(project_path)) / ".orchestrator" / "models.json"
+
+
+def load_project_model_overrides(project_path: str) -> dict[str, Any]:
+    """Load optional per-project model overrides from `.orchestrator/models.json`."""
+    if not project_path:
+        return {}
+    path = get_project_models_path(project_path)
+    if not path.is_file():
+        return {}
+    with path.open("r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, Any] = {}
+    if "orchestrator_model" in data:
+        out["orchestrator_model"] = normalize_orchestrator_model(data["orchestrator_model"])
+    if "worker_model" in data:
+        out["worker_model"] = normalize_worker_model(data["worker_model"])
+    return out
+
+
+def save_project_model_overrides(project_path: str, data: dict[str, Any]) -> Path:
+    """Atomically write per-project model overrides into `.orchestrator/models.json`."""
+    path = get_project_models_path(project_path)
+    existing = load_project_model_overrides(project_path)
+    merged = dict(existing)
+    if "orchestrator_model" in data:
+        if data["orchestrator_model"] is None:
+            merged.pop("orchestrator_model", None)
+        else:
+            merged["orchestrator_model"] = normalize_orchestrator_model(data["orchestrator_model"])
+    if "worker_model" in data:
+        if data["worker_model"] is None:
+            merged.pop("worker_model", None)
+        else:
+            merged["worker_model"] = normalize_worker_model(data["worker_model"])
+    payload = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+    return _atomic_write_text(path, payload, prefix=".models-")
+
+
+def resolve_effective_models(
+    cfg: Config,
+    project_path: str = "",
+    *,
+    task_provider: str = "",
+    task_model: str = "",
+    task_options: list[str] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective orchestrator & worker models with precedence: task > project > global."""
+    orch_spec = copy.deepcopy(cfg.orchestrator_model)
+    orch_source = "global" if (orch_spec.get("provider") or orch_spec.get("model")) else "none"
+
+    wrk_spec = copy.deepcopy(cfg.worker_model)
+    wrk_source = "global"
+
+    proj_overrides = load_project_model_overrides(project_path) if project_path else {}
+    if "orchestrator_model" in proj_overrides:
+        proj_orch = proj_overrides["orchestrator_model"]
+        if proj_orch.get("provider") or proj_orch.get("model"):
+            orch_spec = copy.deepcopy(proj_orch)
+            orch_source = "project"
+        elif proj_orch.get("options"):
+            orch_spec["options"] = list(proj_orch["options"])
+            orch_source = "project"
+
+    if "worker_model" in proj_overrides:
+        wrk_spec = copy.deepcopy(proj_overrides["worker_model"])
+        wrk_source = "project"
+
+    t_prov = task_provider.strip()
+    t_mod = task_model.strip()
+    t_opts = parse_option_strings(task_options) if task_options is not None else None
+
+    if t_prov and t_mod:
+        orch_spec = {"provider": t_prov, "model": t_mod, "options": list(t_opts or [])}
+        orch_source = "task"
+    elif t_prov and not t_mod:
+        raise ValueError(f"task_model: provider '{t_prov}' requires a model")
+    elif t_mod and not t_prov:
+        carried_opts = (
+            list(t_opts)
+            if t_opts is not None
+            else (list(orch_spec["options"]) if t_mod == orch_spec.get("model") else [])
+        )
+        orch_spec = {"provider": orch_spec.get("provider", ""), "model": t_mod, "options": carried_opts}
+        orch_source = "task"
+    elif t_opts:
+        orch_spec["options"] = list(t_opts)
+        orch_source = "task"
+
+    validate_model_spec(
+        orch_spec.get("provider", ""),
+        orch_spec.get("model", ""),
+        orch_spec.get("options", []),
+        label="orchestrator_model",
+    )
+
+    preview: dict[str, Any] | None = None
+    if wrk_spec.get("mode") in ("explicit", "project_default") and wrk_spec.get("provider") and wrk_spec.get("model"):
+        preview = {
+            "providerInstanceId": wrk_spec["provider"],
+            "model": wrk_spec["model"],
+            "options": options_list_to_dict(wrk_spec.get("options") or []),
+        }
+
+    return {
+        "orchestrator_model": orch_spec,
+        "worker_model": wrk_spec,
+        "delegate_target_preview": preview,
+        "sources": {"orchestrator": orch_source, "worker": wrk_source},
+    }
 
 
 def normalize_project_path(raw_path: str) -> str:

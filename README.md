@@ -116,7 +116,25 @@ t3ctl doctor                      # 升级 T3 Code 后 5 秒契约冒烟自检
 t3ctl gate policy --project myproj
 t3ctl gate decision --project myproj --topic "缓存策略" --choice "沿用本地内存" --rationale "单机部署无需 Redis"
 t3ctl gate escalate --project myproj --title "是否删除旧表" --summary "确认无历史查询依赖后删除" --option "A:先重命名归档" --option "B:直接删除" --recommended A
+
+# 模型分层（统筹专用强模型 + 执行防误继承）
+t3ctl model show --project myproj
+t3ctl model set-orchestrator --provider antigravity --model gemini-pro-orchestrator-neon --option thought_level=high
+t3ctl model set-worker --mode explicit --provider antigravity --model gemini-4-carbon --option thought_level=medium
+# 或者让执行子 Agent 显式读取 T3 项目默认模型（防继承统筹高思考选项）：
+t3ctl model set-worker --mode project_default
 ```
+
+---
+
+## 模型分层策略（统筹专用模型 + 执行默认/轻量模型）
+
+在 T3 Code 中，`delegate_task` 若省略 `target` 会默认继承父统筹线程的模型与高思考选项。本套件通过 **双槽位 + 三级优先级（单任务 > 项目 `.orchestrator/models.json` > 全局 `config.json`）** 解决误继承：
+1. **统筹主线程（硬控制）**：启动统筹任务时自动按解析出的 `orchestrator_model` 传入 `t3 thread start --provider ... --model ... --option ...`（普通 `--plain` 任务不受影响）。
+2. **执行子 Agent（防继承契约）**：支持三种 `worker_model.mode`（可在 `/inbox` 右上角「**⚙ 设置**」或 `t3ctl model set-worker` 配置）：
+   - `project_default`（默认）：指令统筹先读 `t3_project_read` 获取项目 `defaultModelSelection` 并显式传入 `delegate_task.target`；
+   - `explicit`（最稳）：向统筹注入精确的 `delegate_task.target` JSON（无选项时显式传 `"options": {}` 清空继承的思考深度）；
+   - `inherit`：子 Agent 直接继承统筹模型。
 
 ---
 

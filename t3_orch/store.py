@@ -23,7 +23,16 @@ try:
 except ImportError:
     msvcrt = None  # type: ignore[assignment]
 
-from .config import Config, get_db_path, get_templates_dir, load_config, normalize_project_path
+from .config import (
+    Config,
+    get_db_path,
+    get_templates_dir,
+    load_config,
+    normalize_project_path,
+    parse_option_strings,
+    resolve_effective_models,
+    validate_model_spec,
+)
 
 
 VALID_TASK_PRIORITIES = ("P0", "P1", "P2")
@@ -46,6 +55,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     thread_id TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
+    options_json TEXT NOT NULL DEFAULT '[]',
     worktree TEXT NOT NULL DEFAULT '',
     branch TEXT NOT NULL DEFAULT '',
     beads_id TEXT NOT NULL DEFAULT '',
@@ -195,13 +205,21 @@ class OrchestratorStore:
     def _ensure_schema(self) -> None:
         with self._locked_conn() as conn:
             conn.executescript(SCHEMA_SQL)
-            cols = {
+            esc_cols = {
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(escalations)").fetchall()
             }
-            if "task_id" not in cols:
+            if "task_id" not in esc_cols:
                 conn.execute(
                     "ALTER TABLE escalations ADD COLUMN task_id TEXT NOT NULL DEFAULT ''"
+                )
+            task_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            if "options_json" not in task_cols:
+                conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'"
                 )
 
     @staticmethod
@@ -222,6 +240,12 @@ class OrchestratorStore:
 
     @staticmethod
     def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        raw_opts = row["options_json"] if "options_json" in keys else "[]"
+        try:
+            options = json.loads(raw_opts or "[]")
+        except json.JSONDecodeError:
+            options = []
         return {
             "id": row["id"],
             "project_path": row["project_path"],
@@ -232,6 +256,7 @@ class OrchestratorStore:
             "thread_id": row["thread_id"],
             "provider": row["provider"],
             "model": row["model"],
+            "options": options if isinstance(options, list) else [],
             "worktree": row["worktree"],
             "branch": row["branch"],
             "beads_id": row["beads_id"],
@@ -309,6 +334,7 @@ class OrchestratorStore:
         priority: str = "P1",
         provider: str = "",
         model: str = "",
+        options: list[str] | None = None,
         worktree: str = "",
         branch: str = "",
         beads_id: str = "",
@@ -323,6 +349,11 @@ class OrchestratorStore:
         clean_title = (title.strip() or clean_goal.splitlines()[0].strip())[:80]
         norm_prio = priority.strip().upper() if priority.strip().upper() in VALID_TASK_PRIORITIES else "P1"
         norm_status = status.strip() if status.strip() in VALID_TASK_STATUSES else "queued"
+        clean_prov = provider.strip()
+        clean_mod = model.strip()
+        norm_opts = parse_option_strings(options)
+        if clean_prov and not clean_mod:
+            raise StoreError(f"task: provider '{clean_prov}' requires a model")
         now = utc_now_iso()
 
         with self._locked_conn() as conn:
@@ -331,8 +362,8 @@ class OrchestratorStore:
                 """
                 INSERT INTO tasks(
                     id, project_path, title, goal, priority, status, thread_id,
-                    provider, model, worktree, branch, beads_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    provider, model, options_json, worktree, branch, beads_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -342,8 +373,9 @@ class OrchestratorStore:
                     norm_prio,
                     norm_status,
                     thread_id.strip(),
-                    provider.strip(),
-                    model.strip(),
+                    clean_prov,
+                    clean_mod,
+                    json.dumps(norm_opts, ensure_ascii=False),
                     worktree.strip(),
                     branch.strip(),
                     beads_id.strip(),
@@ -924,13 +956,58 @@ def format_escalation_resume_message(
     return "\n".join(lines)
 
 
+def format_worker_model_guidance(effective_models: dict[str, Any]) -> str:
+    """Format anti-inheritance instructions for `delegate_task` worker models."""
+    wrk = effective_models.get("worker_model") or {}
+    mode = str(wrk.get("mode") or "project_default")
+    preview = effective_models.get("delegate_target_preview")
+
+    if mode == "explicit" and preview:
+        target_json = json.dumps(preview, ensure_ascii=False)
+        return (
+            "Worker model mode is **`explicit`** (do NOT let workers inherit the Orchestrator's heavy model/options).\n"
+            "Call `orchestrator_capabilities` once per thread, then ALWAYS pass this exact `target` on `delegate_task` "
+            "(notice `\"options\": {}` when empty explicitly clears inherited thought/effort options):\n"
+            f"```json\n{target_json}\n```"
+        )
+
+    if mode == "inherit":
+        return (
+            "Worker model mode is **`inherit`**: delegated workers may inherit the Orchestrator's model and options "
+            "directly (omit `target` unless a specific subtask needs a different model)."
+        )
+
+    lines = [
+        "Worker model mode is **`project_default`**.",
+        "IMPORTANT: In T3 Code, `delegate_task` inherits the parent Orchestrator's model and options by default if `target` is omitted. "
+        "To prevent worker agents from inheriting heavy Orchestrator settings:",
+        "1. Call `t3_project_read` first to inspect `defaultModelSelection` for this project, and call `orchestrator_capabilities` once.",
+        "2. If `defaultModelSelection` defines a provider/model, pass it explicitly in `delegate_task.target` "
+        "(pass `\"options\": {}` if `defaultModelSelection.options` is empty/unset to clear inherited options).",
+    ]
+    if preview:
+        fallback_json = json.dumps(preview, ensure_ascii=False)
+        lines.append(
+            f"3. If `defaultModelSelection` is unset on the project, pass this fallback `target` instead:\n```json\n{fallback_json}\n```"
+        )
+    else:
+        lines.append(
+            "3. If `defaultModelSelection` is unset on the project, pick a fast coding model from `orchestrator_capabilities` "
+            "and pass `target` explicitly (or omit only if no distinct worker model is available)."
+        )
+    return "\n".join(lines)
+
+
 def build_orchestrator_prompt(
     goal: str,
     project_path: str,
     store: OrchestratorStore,
     task_id: str = "",
+    *,
+    cfg: Config | None = None,
+    effective_models: dict[str, Any] | None = None,
 ) -> str:
-    """Wrap a user goal with Orchestrator policy, recent decisions, and dual-channel gate tools."""
+    """Wrap a user goal with Orchestrator policy, worker model guidance, and dual-channel gate tools."""
     proj_dir = Path(project_path)
     policy_path = proj_dir / ".orchestrator" / "POLICY.md"
     if not policy_path.is_file():
@@ -940,6 +1017,10 @@ def build_orchestrator_prompt(
     if policy_path.is_file():
         policy_lines = policy_path.read_text(encoding="utf-8").splitlines()
         policy_excerpt = "\n".join(policy_lines[:60])
+
+    active_cfg = cfg or store._get_config()
+    eff = effective_models or resolve_effective_models(active_cfg, project_path)
+    worker_guidance = format_worker_model_guidance(eff)
 
     recent_decisions = store.list_decisions(project_path=project_path, limit=8)
     dec_lines = [
@@ -965,6 +1046,7 @@ def build_orchestrator_prompt(
         "true business ambiguity, or 2-retry circuit-breakers) via `orch_escalate_to_human` "
         f"(or fallback CLI: `t3ctl gate escalate --project .{task_flag} --title \"...\" --summary \"...\" --option \"A:...\" --option \"B:...\" --recommended A`).\n"
         "5. Run deterministic verification (build/tests/lint) before reporting completion.\n\n"
+        f"## Worker Model Delegation Policy\n{worker_guidance}\n\n"
         f"## Recent Project Decisions\n{dec_block}\n\n"
         f"## Policy Reference ({policy_path.name})\n{policy_excerpt}\n"
     )
@@ -978,28 +1060,54 @@ def dispatch_task_to_t3(
     orchestrator: bool = True,
     options: list[str] | None = None,
     wait: bool = False,
+    cfg: Config | None = None,
 ) -> dict[str, Any]:
-    """Start a T3 thread for a stored task and bind the returned thread_id onto it."""
+    """Start a T3 thread for a stored task with resolved model tiering and bind thread_id."""
     task = store.get_task(task_id)
     if task is None:
         raise StoreError(f"Task '{task_id}' not found")
 
-    prompt = (
-        build_orchestrator_prompt(task["goal"], task["project_path"], store, task_id=task["id"])
-        if orchestrator
-        else task["goal"]
-    )
+    active_cfg = cfg or store._get_config()
+    eff: dict[str, Any] | None = None
+    if orchestrator:
+        eff = resolve_effective_models(
+            active_cfg,
+            task["project_path"],
+            task_provider=task.get("provider", ""),
+            task_model=task.get("model", ""),
+            task_options=options if options is not None else task.get("options"),
+        )
+        orch_m = eff["orchestrator_model"]
+        provider = orch_m.get("provider") or None
+        model = orch_m.get("model") or None
+        eff_opts = orch_m.get("options") or None
+        prompt = build_orchestrator_prompt(
+            task["goal"],
+            task["project_path"],
+            store,
+            task_id=task["id"],
+            cfg=active_cfg,
+            effective_models=eff,
+        )
+    else:
+        provider = task.get("provider") or None
+        model = task.get("model") or None
+        raw_opts = options if options is not None else task.get("options")
+        eff_opts = parse_option_strings(raw_opts) or None
+        validate_model_spec(provider or "", model or "", eff_opts or [], label="plain_task")
+        prompt = task["goal"]
+
     result = adapter.start_thread(
         task["project_path"],
         prompt,
         title=task["title"],
         worktree=task.get("worktree") or None,
         branch=task.get("branch") or None,
-        provider=task.get("provider") or None,
-        model=task.get("model") or None,
-        options=options,
+        provider=provider,
+        model=model,
+        options=eff_opts,
         wait=wait,
     )
     tid = str(result.get("threadId") or "").strip()
     updated = store.update_task(task["id"], status="running", thread_id=tid)
-    return {"task": updated, "result": result}
+    return {"task": updated, "result": result, "effectiveModels": eff}

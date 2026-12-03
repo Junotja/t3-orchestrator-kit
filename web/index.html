@@ -374,15 +374,19 @@
         <textarea id="goalText" placeholder="描述最终目标与约束，统筹 Agent 会拆解并派发子线程..."></textarea>
       </div>
       <details>
-        <summary>高级执行参数（可选：指定 Provider / Model / Worktree）</summary>
+        <summary>高级执行参数（可选：覆盖本次任务的 Provider / Model / Options / Worktree）</summary>
         <div class="grid-2" style="margin-top:8px;">
           <div class="field">
-            <label for="goalProvider">Provider（留空用项目默认）</label>
-            <input id="goalProvider" type="text" placeholder="如 codex / claude / antigravity" />
+            <label for="goalProvider">Provider（留空用全局统筹模型）</label>
+            <input id="goalProvider" type="text" placeholder="如 antigravity / codex / claudeAgent" />
           </div>
           <div class="field">
-            <label for="goalModel">Model（留空用默认）</label>
-            <input id="goalModel" type="text" placeholder="如 gpt-5-codex" />
+            <label for="goalModel">Model（留空用全局统筹模型）</label>
+            <input id="goalModel" type="text" placeholder="如 gemini-pro-orchestrator-neon" />
+          </div>
+          <div class="field">
+            <label for="goalOptions">Options（逗号分隔 k=v，可选）</label>
+            <input id="goalOptions" type="text" placeholder="如 thought_level=high" />
           </div>
           <div class="field">
             <label for="goalWorktree">Worktree 基线分支（可选）</label>
@@ -394,8 +398,9 @@
           </div>
         </div>
       </details>
+      <div id="goalModelPreview" class="stats" style="margin-bottom:8px;"></div>
       <div class="field">
-        <label><input id="goalOrchCheck" type="checkbox" checked /> 注入统筹政策与历史决策（推荐）</label>
+        <label><input id="goalOrchCheck" type="checkbox" checked /> 注入统筹政策、子Agent防继承规则与历史决策（推荐）</label>
       </div>
       <div class="row" style="justify-content:flex-end;">
         <button id="cancelGoalBtn" type="button">取消</button>
@@ -417,8 +422,54 @@
         <label for="setT3WebPort">T3 Code 本地默认端口</label>
         <input id="setT3WebPort" type="number" min="1" max="65535" value="3773" />
       </div>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+      <div class="card-title" style="margin-bottom:6px;">模型分层配置（统筹 vs 执行）</div>
+      <div class="stats" style="margin-bottom:10px;">
+        统筹主线程使用下方专用强推理模型；执行子 Agent 按所选模式防误继承。
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="setOrchProvider">统筹 Provider（可选）</label>
+          <input id="setOrchProvider" type="text" placeholder="如 antigravity" />
+        </div>
+        <div class="field">
+          <label for="setOrchModel">统筹 Model（可选）</label>
+          <input id="setOrchModel" type="text" placeholder="如 gemini-pro-orchestrator-neon" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="setOrchOptions">统筹 Options（逗号或换行分隔 k=v）</label>
+        <input id="setOrchOptions" type="text" placeholder="如 thought_level=high" />
+      </div>
+
+      <div class="field">
+        <label for="setWorkerMode">执行子 Agent 模型模式</label>
+        <select id="setWorkerMode">
+          <option value="project_default">project_default · 跟随 T3 项目默认（未设时回落备选）</option>
+          <option value="explicit">explicit · 显式指定统一执行模型（最稳防继承）</option>
+          <option value="inherit">inherit · 直接继承统筹模型与选项</option>
+        </select>
+      </div>
+      <div id="workerCustomFields">
+        <div class="grid-2">
+          <div class="field">
+            <label for="setWorkerProvider">执行 Worker Provider</label>
+            <input id="setWorkerProvider" type="text" placeholder="如 antigravity" />
+          </div>
+          <div class="field">
+            <label for="setWorkerModel">执行 Worker Model</label>
+            <input id="setWorkerModel" type="text" placeholder="如 claude-sonnet-5-5 或 gemini-4-carbon" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="setWorkerOptions">执行 Worker Options（留空将自动清空继承的 high 思考选项）</label>
+          <input id="setWorkerOptions" type="text" placeholder="如 thought_level=medium（留空传 {}）" />
+        </div>
+      </div>
+
       <div class="row" style="justify-content:flex-end;margin-bottom:14px;">
-        <button id="saveSettingsBtn" class="primary" type="button">保存地址配置</button>
+        <button id="saveSettingsBtn" class="primary" type="button">保存全部设置</button>
       </div>
 
       <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
@@ -892,9 +943,17 @@
         });
       }
 
-      function renderTreeNode(node, isRoot, ov) {
+      function renderTreeNode(node, isRoot, ov, boundThreadIds) {
         const th = node.thread;
         const wrapper = el("div", { className: isRoot ? "" : "tree-node" });
+        const hasChildren = node.children && node.children.length > 0;
+        let rolePill = null;
+        if (th.parentThreadId) {
+          rolePill = el("span", { className: "pill pill-queued", style: "margin-left:6px;", textContent: "子Agent" });
+        } else if (hasChildren || (boundThreadIds && boundThreadIds.has(th.threadId))) {
+          rolePill = el("span", { className: "pill pill-tier2_human", style: "margin-left:6px;", textContent: "统筹" });
+        }
+
         const row = el("div", {
           className: "tree-row",
           onClick: async () => {
@@ -915,6 +974,7 @@
         }, [
           el("div", {}, [
             el("span", { className: "pill pill-" + (th.status || "idle"), textContent: th.status || "unknown" }),
+            rolePill,
             el("span", { className: "meta", style: "margin-left:8px;", textContent: (th.threadId || "").slice(0, 6) }),
             el("span", { style: "margin-left:8px;font-weight:500;", textContent: th.title || "(untitled)" }),
           ]),
@@ -966,7 +1026,7 @@
         }
 
         (node.children || []).forEach((ch) => {
-          wrapper.appendChild(renderTreeNode(ch, false, ov));
+          wrapper.appendChild(renderTreeNode(ch, false, ov, boundThreadIds));
         });
         return wrapper;
       }
@@ -978,8 +1038,11 @@
           root.appendChild(el("div", { className: "empty", textContent: "暂无运行或历史线程。请点击右上角「⚙ 设置」注册项目或「+ 新建任务」启动。" }));
           return;
         }
+        const boundThreadIds = new Set(
+          ((ov && ov.tasks) || []).map((t) => t.thread_id).filter(Boolean)
+        );
         tree.forEach((node) => {
-          root.appendChild(el("div", { style: "margin-bottom:10px;" }, [renderTreeNode(node, true, ov)]));
+          root.appendChild(el("div", { style: "margin-bottom:10px;" }, [renderTreeNode(node, true, ov, boundThreadIds)]));
         });
       }
 
@@ -1071,6 +1134,17 @@
         document.getElementById("newProjInline").style.display = select.value === NEW_PROJ_SENTINEL ? "block" : "none";
       }
 
+      function formatModelLabel(m) {
+        if (!m || (!m.provider && !m.model)) return "项目默认";
+        const base = (m.provider && m.model) ? (m.provider + "/" + m.model) : m.model;
+        return (m.options && m.options.length) ? (base + " [" + m.options.join(", ") + "]") : base;
+      }
+
+      function toggleWorkerFieldsVisibility() {
+        const mode = document.getElementById("setWorkerMode").value;
+        document.getElementById("workerCustomFields").style.display = mode === "inherit" ? "none" : "block";
+      }
+
       async function submitTask(dispatchNow) {
         const goal = document.getElementById("goalText").value.trim();
         if (!goal) { showBanner("任务目标不能为空"); return; }
@@ -1084,6 +1158,7 @@
           goal,
           provider: document.getElementById("goalProvider").value.trim(),
           model: document.getElementById("goalModel").value.trim(),
+          options: document.getElementById("goalOptions").value.trim(),
           worktree: document.getElementById("goalWorktree").value.trim(),
           branch: document.getElementById("goalBranch").value.trim(),
           orchestrator: document.getElementById("goalOrchCheck").checked,
@@ -1095,7 +1170,7 @@
         }
         try {
           await apiFetch("/tasks", { method: "POST", body: JSON.stringify(payload) });
-          ["goalText", "goalTitle", "newGoalProjPath", "newGoalProjName", "goalProvider", "goalModel", "goalWorktree", "goalBranch"].forEach((id) => {
+          ["goalText", "goalTitle", "newGoalProjPath", "newGoalProjName", "goalProvider", "goalModel", "goalOptions", "goalWorktree", "goalBranch"].forEach((id) => {
             document.getElementById(id).value = "";
           });
           document.getElementById("newGoalModal").classList.remove("open");
@@ -1137,6 +1212,13 @@
 
       document.getElementById("newGoalBtn").addEventListener("click", () => {
         populateGoalProjects();
+        const ov = state.overview || {};
+        const orchM = ov.orchestratorModel || {};
+        const wrkM = ov.workerModel || {};
+        document.getElementById("goalModelPreview").textContent =
+          "当前默认分层 · 统筹: " + formatModelLabel(orchM) +
+          " · 子Agent: " + (wrkM.mode || "project_default") +
+          ((wrkM.provider && wrkM.model) ? (" (" + formatModelLabel(wrkM) + ")") : "");
         document.getElementById("newGoalModal").classList.add("open");
       });
       document.getElementById("cancelGoalBtn").addEventListener("click", () => {
@@ -1145,11 +1227,26 @@
       document.getElementById("queueTaskBtn").addEventListener("click", () => submitTask(false));
       document.getElementById("submitGoalBtn").addEventListener("click", () => submitTask(true));
 
+      document.getElementById("setWorkerMode").addEventListener("change", toggleWorkerFieldsVisibility);
+
       document.getElementById("settingsBtn").addEventListener("click", () => {
         const ov = state.overview || {};
         document.getElementById("setT3WebUrl").value = ov.t3WebBaseUrl || "";
         document.getElementById("setT3WebUrl").placeholder = "自动探测: " + resolveT3BaseUrl(ov);
         document.getElementById("setT3WebPort").value = String(ov.t3WebPort || 3773);
+
+        const orchM = ov.orchestratorModel || {};
+        document.getElementById("setOrchProvider").value = orchM.provider || "";
+        document.getElementById("setOrchModel").value = orchM.model || "";
+        document.getElementById("setOrchOptions").value = (orchM.options || []).join(", ");
+
+        const wrkM = ov.workerModel || {};
+        document.getElementById("setWorkerMode").value = wrkM.mode || "project_default";
+        document.getElementById("setWorkerProvider").value = wrkM.provider || "";
+        document.getElementById("setWorkerModel").value = wrkM.model || "";
+        document.getElementById("setWorkerOptions").value = (wrkM.options || []).join(", ");
+        toggleWorkerFieldsVisibility();
+
         renderSettingsProjects();
         document.getElementById("settingsModal").classList.add("open");
       });
@@ -1163,6 +1260,17 @@
             body: JSON.stringify({
               t3WebBaseUrl: document.getElementById("setT3WebUrl").value.trim(),
               t3WebPort: Number(document.getElementById("setT3WebPort").value || 3773),
+              orchestratorModel: {
+                provider: document.getElementById("setOrchProvider").value.trim(),
+                model: document.getElementById("setOrchModel").value.trim(),
+                options: document.getElementById("setOrchOptions").value.trim(),
+              },
+              workerModel: {
+                mode: document.getElementById("setWorkerMode").value,
+                provider: document.getElementById("setWorkerProvider").value.trim(),
+                model: document.getElementById("setWorkerModel").value.trim(),
+                options: document.getElementById("setWorkerOptions").value.trim(),
+              },
             }),
           });
           await refreshAll();

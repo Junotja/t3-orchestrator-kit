@@ -17,8 +17,20 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from t3_orch.beads_adapter import BeadsAdapter
-from t3_orch.config import Config
-from t3_orch.store import OrchestratorStore, StoreError, _acquire_file_lock, _release_file_lock
+from t3_orch.config import (
+    Config,
+    options_list_to_dict,
+    resolve_effective_models,
+    save_project_model_overrides,
+    validate_model_spec,
+)
+from t3_orch.store import (
+    OrchestratorStore,
+    StoreError,
+    _acquire_file_lock,
+    _release_file_lock,
+    build_orchestrator_prompt,
+)
 
 
 MOCK_BD_SCRIPT = """#!/usr/bin/env python3
@@ -268,6 +280,124 @@ class TestStoreAndBeads(unittest.TestCase):
         with lock_file.open("a+b") as fh:
             _acquire_file_lock(fh)
             _release_file_lock(fh)
+
+    def test_model_tiering_precedence_prompts_and_v2_task_migration(self) -> None:
+        # Validation rules
+        with self.assertRaises(ValueError):
+            validate_model_spec("antigravity", "", [], label="test")
+        with self.assertRaises(ValueError):
+            validate_model_spec("", "gemini-4", ["thought_level=high"], label="test")
+        self.assertEqual(options_list_to_dict(["thought_level=medium", "fastMode=true"]), {
+            "thought_level": "medium",
+            "fastMode": True,
+        })
+
+        # 3-tier precedence: task > project models.json > global config
+        cfg = Config(
+            orchestrator_model={
+                "provider": "antigravity",
+                "model": "gemini-pro-orchestrator-neon",
+                "options": ["thought_level=high"],
+            },
+            worker_model={
+                "mode": "explicit",
+                "provider": "antigravity",
+                "model": "gemini-4-carbon",
+                "options": [],
+            },
+        )
+        eff_global = resolve_effective_models(cfg, str(self.proj_dir))
+        self.assertEqual(eff_global["sources"]["orchestrator"], "global")
+        self.assertEqual(eff_global["delegate_target_preview"], {
+            "providerInstanceId": "antigravity",
+            "model": "gemini-4-carbon",
+            "options": {},
+        })
+
+        # Explicit prompt injects exact JSON with empty options {} to clear inherited options
+        prompt_explicit = build_orchestrator_prompt("Goal A", str(self.proj_dir), self.store, cfg=cfg)
+        self.assertIn('"options": {}', prompt_explicit)
+        self.assertIn('"model": "gemini-4-carbon"', prompt_explicit)
+
+        # Project override
+        save_project_model_overrides(
+            str(self.proj_dir),
+            {
+                "orchestrator_model": {
+                    "provider": "antigravity",
+                    "model": "claude-opus-5-5",
+                    "options": ["thought_level=medium"],
+                },
+                "worker_model": {
+                    "mode": "project_default",
+                    "provider": "",
+                    "model": "",
+                    "options": [],
+                },
+            },
+        )
+        eff_proj = resolve_effective_models(cfg, str(self.proj_dir))
+        self.assertEqual(eff_proj["sources"]["orchestrator"], "project")
+        self.assertEqual(eff_proj["orchestrator_model"]["model"], "claude-opus-5-5")
+        self.assertEqual(eff_proj["worker_model"]["mode"], "project_default")
+
+        prompt_proj_def = build_orchestrator_prompt("Goal B", str(self.proj_dir), self.store, cfg=cfg)
+        self.assertIn("t3_project_read", prompt_proj_def)
+
+        # Task override (switching to codex clears antigravity thought_level!)
+        eff_task = resolve_effective_models(
+            cfg,
+            str(self.proj_dir),
+            task_provider="codex",
+            task_model="gpt-5-codex",
+        )
+        self.assertEqual(eff_task["sources"]["orchestrator"], "task")
+        self.assertEqual(eff_task["orchestrator_model"]["options"], [])
+
+        # Verify inherit mode prompt
+        cfg_inh = Config(worker_model={"mode": "inherit", "provider": "", "model": "", "options": []})
+        prompt_inh = build_orchestrator_prompt(
+            "Goal C",
+            str(self.proj_dir),
+            self.store,
+            effective_models=resolve_effective_models(cfg_inh),
+        )
+        self.assertIn("`inherit`", prompt_inh)
+
+        # Verify v0.2 tasks table without options_json migrates cleanly
+        v2_db = self.tmp_path / "v2_legacy.db"
+        conn = sqlite3.connect(str(v2_db))
+        conn.execute(
+            """
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                project_path TEXT NOT NULL,
+                title TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                priority TEXT NOT NULL DEFAULT 'P1',
+                status TEXT NOT NULL DEFAULT 'queued',
+                thread_id TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                worktree TEXT NOT NULL DEFAULT '',
+                branch TEXT NOT NULL DEFAULT '',
+                beads_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+        migrated_v2 = OrchestratorStore(db_path=v2_db)
+        mtask = migrated_v2.create_task(
+            str(self.proj_dir),
+            "Legacy task migration",
+            provider="antigravity",
+            model="gemini-pro-orchestrator-neon",
+            options=["thought_level=high"],
+        )
+        self.assertEqual(mtask["options"], ["thought_level=high"])
 
 
 if __name__ == "__main__":

@@ -132,6 +132,8 @@ class TestGateMCP(unittest.TestCase):
 
         policy_out = json.loads(responses[3]["result"]["content"][0]["text"])
         self.assertIn("Never touch prod DB", policy_out["policy_markdown"])
+        self.assertIn("model_tiering", policy_out)
+        self.assertIn("worker_model_guidance", policy_out)
 
         dec_out = json.loads(responses[4]["result"]["content"][0]["text"])
         self.assertTrue(dec_out["ok"])

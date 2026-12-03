@@ -23,6 +23,9 @@ from .config import (
     get_web_dir,
     init_project_workspace,
     load_config,
+    normalize_orchestrator_model,
+    normalize_worker_model,
+    parse_option_strings,
     remove_project,
     resolve_project,
     save_config,
@@ -266,6 +269,8 @@ class InboxRequestHandler(BaseHTTPRequestHandler):
                     "t3WebBaseUrl": self.server.effective_t3_web_base_url(cfg),
                     "t3WebPort": cfg.t3_web_port,
                     "inboxPort": self.server.server_address[1],
+                    "orchestratorModel": cfg.orchestrator_model,
+                    "workerModel": cfg.worker_model,
                 },
             )
             return
@@ -469,25 +474,31 @@ class InboxRequestHandler(BaseHTTPRequestHandler):
                 "t3WebBaseUrl": t3_base,
                 "t3WebPort": cfg.t3_web_port,
                 "inboxPort": self.server.server_address[1],
+                "orchestratorModel": cfg.orchestrator_model,
+                "workerModel": cfg.worker_model,
                 "serverTime": utc_now_iso(),
             },
         )
 
     def _handle_update_settings(self, body: dict[str, Any]) -> None:
         cfg = self.server.current_config()
-        if "t3WebBaseUrl" in body:
-            val = str(body.get("t3WebBaseUrl") or "").strip().rstrip("/")
-            cfg.t3_web_base_url = val
-            self.server.t3_web_base_url_override = val
-        if "t3WebPort" in body and body.get("t3WebPort") not in (None, ""):
-            try:
+        try:
+            if "t3WebBaseUrl" in body:
+                val = str(body.get("t3WebBaseUrl") or "").strip().rstrip("/")
+                cfg.t3_web_base_url = val
+                self.server.t3_web_base_url_override = val
+            if "t3WebPort" in body and body.get("t3WebPort") not in (None, ""):
                 port_val = int(body["t3WebPort"])
                 if not (1 <= port_val <= 65535):
                     raise ValueError("t3WebPort must be between 1 and 65535")
                 cfg.t3_web_port = port_val
-            except (TypeError, ValueError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
+            if "orchestratorModel" in body:
+                cfg.orchestrator_model = normalize_orchestrator_model(body.get("orchestratorModel"))
+            if "workerModel" in body:
+                cfg.worker_model = normalize_worker_model(body.get("workerModel"))
+        except (TypeError, ValueError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
 
         self.server.save_runtime_config(cfg)
         self.server.invalidate_cache()
@@ -497,6 +508,8 @@ class InboxRequestHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "t3WebBaseUrl": self.server.effective_t3_web_base_url(cfg),
                 "t3WebPort": cfg.t3_web_port,
+                "orchestratorModel": cfg.orchestrator_model,
+                "workerModel": cfg.worker_model,
             },
         )
 
@@ -564,6 +577,7 @@ class InboxRequestHandler(BaseHTTPRequestHandler):
             project_path = resolve_project(cfg, raw_proj)
 
         try:
+            parsed_opts = parse_option_strings(body.get("options"))
             task = self.server.store.create_task(
                 project_path,
                 goal,
@@ -571,11 +585,12 @@ class InboxRequestHandler(BaseHTTPRequestHandler):
                 priority=str(body.get("priority") or "P1").strip(),
                 provider=str(body.get("provider") or "").strip(),
                 model=str(body.get("model") or "").strip(),
+                options=parsed_opts,
                 worktree=str(body.get("worktree") or "").strip(),
                 branch=str(body.get("branch") or "").strip(),
                 beads_id=str(body.get("beadsId") or "").strip(),
             )
-        except StoreError as exc:
+        except (StoreError, ValueError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
 
@@ -589,10 +604,17 @@ class InboxRequestHandler(BaseHTTPRequestHandler):
                     self.server.adapter,
                     task["id"],
                     orchestrator=orchestrator,
+                    cfg=cfg,
                 )
                 task = dispatched["task"]
                 dispatch_res = dispatched["result"]
-            except (T3AdapterError, StoreError) as exc:
+            except (StoreError, ValueError) as exc:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "task": task, "error": str(exc)},
+                )
+                return
+            except T3AdapterError as exc:
                 self._send_json(
                     HTTPStatus.BAD_GATEWAY,
                     {"ok": False, "task": task, "error": str(exc)},
@@ -606,6 +628,7 @@ class InboxRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_dispatch_task(self, task_id: str, body: dict[str, Any]) -> None:
+        cfg = self.server.current_config()
         orchestrator = bool(body.get("orchestrator", True))
         try:
             dispatched = dispatch_task_to_t3(
@@ -613,8 +636,9 @@ class InboxRequestHandler(BaseHTTPRequestHandler):
                 self.server.adapter,
                 task_id,
                 orchestrator=orchestrator,
+                cfg=cfg,
             )
-        except StoreError as exc:
+        except (StoreError, ValueError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
         except T3AdapterError as exc:
@@ -718,24 +742,30 @@ class InboxRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "goal is required"})
             return
 
-        task = self.server.store.create_task(
-            project_path,
-            goal,
-            title=title or goal[:60],
-            priority=str(body.get("priority") or "P1").strip(),
-            provider=str(body.get("provider") or "").strip(),
-            model=str(body.get("model") or "").strip(),
-            worktree=str(body.get("worktree") or "").strip(),
-            branch=str(body.get("branch") or "").strip(),
-        )
         try:
+            parsed_opts = parse_option_strings(body.get("options"))
+            task = self.server.store.create_task(
+                project_path,
+                goal,
+                title=title or goal[:60],
+                priority=str(body.get("priority") or "P1").strip(),
+                provider=str(body.get("provider") or "").strip(),
+                model=str(body.get("model") or "").strip(),
+                options=parsed_opts,
+                worktree=str(body.get("worktree") or "").strip(),
+                branch=str(body.get("branch") or "").strip(),
+            )
             dispatched = dispatch_task_to_t3(
                 self.server.store,
                 self.server.adapter,
                 task["id"],
                 orchestrator=orchestrator,
+                cfg=cfg,
             )
-        except (T3AdapterError, StoreError) as exc:
+        except (StoreError, ValueError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except T3AdapterError as exc:
             self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "task": task, "error": str(exc)})
             return
         self.server.invalidate_cache()

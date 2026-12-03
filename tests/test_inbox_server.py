@@ -71,7 +71,7 @@ class _FakeAdapter:
         return {"ok": True}
 
     def start_thread(self, project: str, message: str, title: str | None = None, **kwargs) -> dict:
-        self.started.append((project, message, title))
+        self.started.append((project, message, title, kwargs))
         return {"threadId": "dddd4444-0000-0000-0000-000000000004"}
 
 
@@ -165,15 +165,40 @@ class TestInboxServer(unittest.TestCase):
         self.assertEqual(ov["t3WebPort"], 3773)
         self.assertEqual(ov["inboxPort"], self.port)
 
-        # Settings update & project management endpoints
+        # Settings update (including model tiering) & validation
+        st_bad_set, _, _ = self._req(
+            "/inbox/api/settings",
+            method="POST",
+            body={"orchestratorModel": {"provider": "antigravity", "model": "", "options": []}},
+            headers={"Authorization": "Bearer secret-token-123"},
+        )
+        self.assertEqual(st_bad_set, 400)
+
         st_set, _, raw_set = self._req(
             "/inbox/api/settings",
             method="POST",
-            body={"t3WebBaseUrl": "http://127.0.0.1:3773", "t3WebPort": 3773},
+            body={
+                "t3WebBaseUrl": "http://127.0.0.1:3773",
+                "t3WebPort": 3773,
+                "orchestratorModel": {
+                    "provider": "antigravity",
+                    "model": "gemini-pro-orchestrator-neon",
+                    "options": ["thought_level=high"],
+                },
+                "workerModel": {
+                    "mode": "explicit",
+                    "provider": "antigravity",
+                    "model": "claude-sonnet-5-5",
+                    "options": [],
+                },
+            },
             headers={"Authorization": "Bearer secret-token-123"},
         )
         self.assertEqual(st_set, 200)
-        self.assertEqual(json.loads(raw_set)["t3WebBaseUrl"], "http://127.0.0.1:3773")
+        set_data = json.loads(raw_set)
+        self.assertEqual(set_data["t3WebBaseUrl"], "http://127.0.0.1:3773")
+        self.assertEqual(set_data["orchestratorModel"]["model"], "gemini-pro-orchestrator-neon")
+        self.assertEqual(set_data["workerModel"]["model"], "claude-sonnet-5-5")
 
         extra_proj = self.tmp_path / "extra_proj"
         extra_proj.mkdir(parents=True, exist_ok=True)
@@ -187,7 +212,7 @@ class TestInboxServer(unittest.TestCase):
         self.assertTrue((extra_proj / ".orchestrator" / "POLICY.md").is_file())
         self.assertEqual(len(json.loads(raw_proj)["projects"]), 2)
 
-        # Task queue create -> dispatch -> status -> delete
+        # Task queue create -> dispatch -> status -> delete (verifies orchestrator_model forwarded!)
         st_task, _, raw_task = self._req(
             "/inbox/api/tasks",
             method="POST",
@@ -206,6 +231,10 @@ class TestInboxServer(unittest.TestCase):
         )
         self.assertEqual(st_disp, 200)
         self.assertEqual(json.loads(raw_disp)["task"]["status"], "running")
+        self.assertEqual(self.adapter.started[-1][3]["provider"], "antigravity")
+        self.assertEqual(self.adapter.started[-1][3]["model"], "gemini-pro-orchestrator-neon")
+        self.assertEqual(self.adapter.started[-1][3]["options"], ["thought_level=high"])
+        self.assertIn('"model": "claude-sonnet-5-5"', self.adapter.started[-1][1])
 
         st_done, _, raw_done = self._req(
             f"/inbox/api/tasks/{task_id}/status",

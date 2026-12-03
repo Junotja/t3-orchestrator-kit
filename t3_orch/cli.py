@@ -17,16 +17,26 @@ from . import __version__
 from .beads_adapter import BeadsAdapter
 from .config import (
     Config,
+    VALID_WORKER_MODES,
     add_project,
+    default_orchestrator_model,
+    default_worker_model,
     extract_project_name,
     get_config_path,
     init_project_workspace,
     is_path_within,
     load_config,
+    load_project_model_overrides,
+    normalize_orchestrator_model,
     normalize_project_path,
+    normalize_worker_model,
+    parse_option_strings,
     remove_project,
+    resolve_effective_models,
     resolve_project,
     save_config,
+    save_project_model_overrides,
+    validate_model_spec,
 )
 from .gate_mcp import GateMCPService
 from .store import (
@@ -529,17 +539,42 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise ValueError("Goal message cannot be empty")
 
     title = args.title or _truncate(goal, 60)
+    task_opts = parse_option_strings(args.option)
     if args.no_task:
-        prompt = goal if args.plain else build_orchestrator_prompt(goal, project_path, store)
+        if args.plain:
+            validate_model_spec(args.provider or "", args.model or "", task_opts, label="plain_run")
+            prompt = goal
+            prov = args.provider
+            mod = args.model
+            opts = task_opts or None
+        else:
+            eff = resolve_effective_models(
+                cfg,
+                project_path,
+                task_provider=args.provider or "",
+                task_model=args.model or "",
+                task_options=args.option,
+            )
+            orch_m = eff["orchestrator_model"]
+            prov = orch_m.get("provider") or None
+            mod = orch_m.get("model") or None
+            opts = orch_m.get("options") or None
+            prompt = build_orchestrator_prompt(
+                goal,
+                project_path,
+                store,
+                cfg=cfg,
+                effective_models=eff,
+            )
         result = adapter.start_thread(
             project_path,
             prompt,
             title=title,
             worktree=args.worktree,
             branch=args.branch,
-            provider=args.provider,
-            model=args.model,
-            options=args.option,
+            provider=prov,
+            model=mod,
+            options=opts,
             wait=args.wait,
         )
         task_obj = None
@@ -551,6 +586,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             priority=args.priority,
             provider=args.provider or "",
             model=args.model or "",
+            options=task_opts,
             worktree=args.worktree or "",
             branch=args.branch or "",
         )
@@ -559,8 +595,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             adapter,
             created_task["id"],
             orchestrator=not args.plain,
-            options=args.option,
+            options=task_opts if task_opts else None,
             wait=args.wait,
+            cfg=cfg,
         )
         task_obj = dispatched["task"]
         result = dispatched["result"]
@@ -678,6 +715,7 @@ def cmd_task(args: argparse.Namespace) -> int:
             priority=args.priority,
             provider=args.provider or "",
             model=args.model or "",
+            options=parse_option_strings(args.option),
             worktree=args.worktree or "",
             branch=args.branch or "",
         )
@@ -711,6 +749,7 @@ def cmd_task(args: argparse.Namespace) -> int:
             args.task_id,
             orchestrator=not args.plain,
             wait=args.wait,
+            cfg=cfg,
         )
         task = res["task"]
         if args.json:
@@ -741,6 +780,113 @@ def cmd_task(args: argparse.Namespace) -> int:
             _print_json({"ok": True, "task": task})
         else:
             print(f"Deleted {task['id']}.")
+        return 0
+
+    return 1
+
+
+def _format_model_summary(spec: dict[str, Any]) -> str:
+    prov = spec.get("provider") or ""
+    mod = spec.get("model") or ""
+    opts = spec.get("options") or []
+    base = f"{prov}/{mod}" if (prov and mod) else (mod or "(T3 project default)")
+    if opts:
+        return f"{base} [{', '.join(opts)}]"
+    return base
+
+
+def cmd_model(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    action = args.model_action
+    project_path = resolve_project(cfg, args.project) if args.project else ""
+
+    if action == "show":
+        proj_overrides = load_project_model_overrides(project_path) if project_path else {}
+        effective = resolve_effective_models(cfg, project_path)
+        payload = {
+            "global": {
+                "orchestrator_model": cfg.orchestrator_model,
+                "worker_model": cfg.worker_model,
+            },
+            "project": project_path,
+            "project_overrides": proj_overrides,
+            "effective": effective,
+        }
+        if args.json:
+            _print_json(payload)
+            return 0
+        orch_eff = effective["orchestrator_model"]
+        wrk_eff = effective["worker_model"]
+        src = effective["sources"]
+        print(f"Orchestrator [{src['orchestrator']}]: {_format_model_summary(orch_eff)}")
+        print(f"Worker       [{src['worker']}]: mode={wrk_eff['mode']} | {_format_model_summary(wrk_eff)}")
+        if effective.get("delegate_target_preview"):
+            import json as _json
+
+            print(f"Delegate Target JSON: {_json.dumps(effective['delegate_target_preview'], ensure_ascii=False)}")
+        return 0
+
+    if action == "set-orchestrator":
+        if args.clear:
+            spec = default_orchestrator_model()
+        else:
+            spec = normalize_orchestrator_model(
+                {
+                    "provider": args.provider or "",
+                    "model": args.model or "",
+                    "options": args.option or [],
+                }
+            )
+            if not spec["provider"] and not spec["model"]:
+                raise ValueError("Pass --provider and --model (or --clear to reset)")
+
+        if project_path:
+            out_path = save_project_model_overrides(
+                project_path,
+                {"orchestrator_model": None if args.clear else spec},
+            )
+            scope = f"project:{project_path} ({out_path})"
+        else:
+            cfg.orchestrator_model = spec
+            out_path = save_config(cfg)
+            scope = f"global ({out_path})"
+
+        if args.json:
+            _print_json({"ok": True, "scope": scope, "orchestrator_model": spec})
+        else:
+            verb = "Cleared" if args.clear else "Set"
+            print(f"{verb} orchestrator model [{scope}]: {_format_model_summary(spec)}")
+        return 0
+
+    if action == "set-worker":
+        if args.clear:
+            spec = default_worker_model()
+        else:
+            spec = normalize_worker_model(
+                {
+                    "mode": args.mode,
+                    "provider": args.provider or "",
+                    "model": args.model or "",
+                    "options": args.option or [],
+                }
+            )
+
+        if project_path:
+            out_path = save_project_model_overrides(
+                project_path,
+                {"worker_model": None if args.clear else spec},
+            )
+            scope = f"project:{project_path} ({out_path})"
+        else:
+            cfg.worker_model = spec
+            out_path = save_config(cfg)
+            scope = f"global ({out_path})"
+
+        if args.json:
+            _print_json({"ok": True, "scope": scope, "worker_model": spec})
+        else:
+            verb = "Cleared" if args.clear else "Set"
+            print(f"{verb} worker model [{scope}]: mode={spec['mode']} | {_format_model_summary(spec)}")
         return 0
 
     return 1
@@ -1009,6 +1155,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_task_add.add_argument("--priority", choices=list(VALID_TASK_PRIORITIES), default="P1")
     p_task_add.add_argument("--provider", help="Provider instance id")
     p_task_add.add_argument("--model", help="Model slug")
+    p_task_add.add_argument("--option", action="append", help="Model option id=value (repeatable)")
     p_task_add.add_argument("--worktree", help="Base ref for git worktree")
     p_task_add.add_argument("--branch", help="Branch name for new worktree")
     p_task_add.add_argument("--json", action="store_true")
@@ -1114,6 +1261,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--project", "-p", help="Sample project for t3 thread schema checks")
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_model = sub.add_parser("model", help="Configure dedicated Orchestrator & Worker model tiering")
+    model_sub = p_model.add_subparsers(dest="model_action", required=True)
+
+    p_m_show = model_sub.add_parser("show", help="Show global, project, and effective model tiering")
+    p_m_show.add_argument("--project", "-p", help="Project name or path")
+    p_m_show.add_argument("--json", action="store_true")
+    p_m_show.set_defaults(func=cmd_model)
+
+    p_m_orch = model_sub.add_parser("set-orchestrator", help="Set dedicated Orchestrator model")
+    p_m_orch.add_argument("--provider", help="Provider instance id")
+    p_m_orch.add_argument("--model", help="Model slug")
+    p_m_orch.add_argument("--option", action="append", help="Model option id=value (repeatable)")
+    p_m_orch.add_argument("--clear", action="store_true", help="Clear orchestrator model override")
+    p_m_orch.add_argument("--project", "-p", help="Save per-project override instead of global config")
+    p_m_orch.add_argument("--json", action="store_true")
+    p_m_orch.set_defaults(func=cmd_model)
+
+    p_m_wrk = model_sub.add_parser("set-worker", help="Set Worker model mode and optional explicit target")
+    p_m_wrk.add_argument("--mode", choices=list(VALID_WORKER_MODES), default="project_default")
+    p_m_wrk.add_argument("--provider", help="Worker provider instance id")
+    p_m_wrk.add_argument("--model", help="Worker model slug")
+    p_m_wrk.add_argument("--option", action="append", help="Worker option id=value (repeatable)")
+    p_m_wrk.add_argument("--clear", action="store_true", help="Reset worker model override")
+    p_m_wrk.add_argument("--project", "-p", help="Save per-project override instead of global config")
+    p_m_wrk.add_argument("--json", action="store_true")
+    p_m_wrk.set_defaults(func=cmd_model)
 
     return parser
 

@@ -10,8 +10,8 @@ from typing import Any
 
 from . import __version__
 from .beads_adapter import BeadsAdapter
-from .config import get_templates_dir, load_config, resolve_project
-from .store import OrchestratorStore
+from .config import get_templates_dir, load_config, resolve_effective_models, resolve_project
+from .store import OrchestratorStore, format_worker_model_guidance
 
 
 SERVER_INFO = {"name": "t3-orchestrator-gate", "version": __version__}
@@ -64,11 +64,17 @@ class GateMCPService:
             lines = decisions_md_path.read_text(encoding="utf-8").splitlines()
             decisions_md_tail = "\n".join(lines[-80:])
 
+        cfg = load_config()
+        model_tiering = resolve_effective_models(cfg, project_path)
+        worker_guidance = format_worker_model_guidance(model_tiering)
+
         payload = {
             "project_path": project_path,
             "policy_source": policy_source,
             "policy_markdown": policy_text,
             "workflow_markdown": workflow_text,
+            "model_tiering": model_tiering,
+            "worker_model_guidance": worker_guidance,
             "recent_decisions": decisions,
             "decisions_md_tail": decisions_md_tail,
         }

@@ -276,6 +276,77 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(t_done.returncode, 0, msg=t_done.stderr)
         self.assertIn("done", t_done.stdout)
 
+        # Model tiering CLI commands + enforcement on `t3ctl run` vs `--plain`
+        m_orch = self._run_cli(
+            "model",
+            "set-orchestrator",
+            "--provider",
+            "antigravity",
+            "--model",
+            "gemini-pro-orchestrator-neon",
+            "--option",
+            "thought_level=high",
+        )
+        self.assertEqual(m_orch.returncode, 0, msg=m_orch.stderr)
+
+        m_wrk = self._run_cli(
+            "model",
+            "set-worker",
+            "--mode",
+            "explicit",
+            "--provider",
+            "antigravity",
+            "--model",
+            "claude-sonnet-5-5",
+        )
+        self.assertEqual(m_wrk.returncode, 0, msg=m_wrk.stderr)
+
+        m_show = self._run_cli("model", "show", "--json")
+        self.assertEqual(m_show.returncode, 0, msg=m_show.stderr)
+        m_data = json.loads(m_show.stdout)
+        self.assertEqual(m_data["effective"]["orchestrator_model"]["model"], "gemini-pro-orchestrator-neon")
+        self.assertEqual(m_data["effective"]["delegate_target_preview"]["model"], "claude-sonnet-5-5")
+        self.assertEqual(m_data["effective"]["delegate_target_preview"]["options"], {})
+
+        run_tiered = self._run_cli("run", "Tiered orchestrator goal", "--project", "demo")
+        self.assertEqual(run_tiered.returncode, 0, msg=run_tiered.stderr)
+
+        run_plain = self._run_cli("run", "Plain goal", "--project", "demo", "--plain", "--no-task")
+        self.assertEqual(run_plain.returncode, 0, msg=run_plain.stderr)
+
+        all_calls = [json.loads(ln) for ln in self.log_file.read_text(encoding="utf-8").splitlines()]
+        tiered_call = [
+            c for c in all_calls
+            if c["args"][:2] == ["thread", "start"] and "Tiered orchestrator goal" in c["stdin"]
+        ][-1]
+        self.assertIn("--provider", tiered_call["args"])
+        self.assertIn("gemini-pro-orchestrator-neon", tiered_call["args"])
+        self.assertIn("thought_level=high", tiered_call["args"])
+        self.assertIn('"model": "claude-sonnet-5-5"', tiered_call["stdin"])
+        self.assertIn('"options": {}', tiered_call["stdin"])
+
+        plain_call = [
+            c for c in all_calls
+            if c["args"][:2] == ["thread", "start"] and c["stdin"] == "Plain goal"
+        ][-1]
+        self.assertNotIn("--provider", plain_call["args"])
+        self.assertNotIn("gemini-pro-orchestrator-neon", plain_call["args"])
+
+        # Project-level override
+        m_proj = self._run_cli(
+            "model",
+            "set-orchestrator",
+            "--project",
+            "demo",
+            "--provider",
+            "antigravity",
+            "--model",
+            "claude-opus-5-5",
+        )
+        self.assertEqual(m_proj.returncode, 0, msg=m_proj.stderr)
+        m_show_proj = self._run_cli("model", "show", "--project", "demo", "--json")
+        self.assertEqual(json.loads(m_show_proj.stdout)["effective"]["orchestrator_model"]["model"], "claude-opus-5-5")
+
 
 if __name__ == "__main__":
     unittest.main()
