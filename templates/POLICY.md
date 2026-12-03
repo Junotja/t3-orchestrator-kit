@@ -1,6 +1,6 @@
 # Orchestrator Decision Policy (Tier 0 / Tier 1 / Tier 2)
 
-This policy defines what workers resolve automatically, what the Orchestrator absorbs without interrupting the human, and what **must** escalate via `orch_escalate_to_human`.
+This policy defines what workers resolve automatically, what the Orchestrator absorbs without interrupting the human, and what **must** escalate via `orch_escalate_to_human` (or fallback CLI `t3ctl gate escalate`).
 
 ---
 
@@ -23,7 +23,7 @@ The Orchestrator MUST make the call and keep moving — **do not bother the huma
 - Merging clean worktree branches after deterministic verification (build + tests + lint) passes
 - Resolving minor merge conflicts inside feature/integration branches
 
-Whenever making a non-trivial Tier-1 choice, call `orch_record_decision` so future sessions inherit the precedent automatically.
+Whenever making a non-trivial Tier-1 choice, call `orch_record_decision` (or `t3ctl gate decision`) so future sessions inherit the precedent automatically.
 
 ---
 

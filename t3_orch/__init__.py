@@ -1,3 +1,3 @@
 """Zero-fork orchestration kit for official T3 Code."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from t3_orch.t3_adapter import T3Adapter, T3AdapterError
+from t3_orch.config import extract_project_name, has_path_separator
+from t3_orch.t3_adapter import T3Adapter, T3AdapterError, build_thread_links, parse_t3_thread_link
 
 
 MOCK_T3_SCRIPT = """#!/usr/bin/env python3
@@ -264,6 +265,38 @@ class TestT3Adapter(unittest.TestCase):
         broken = T3Adapter(t3_bin="/nonexistent/t3-missing-bin")
         bad_report = broken.doctor()
         self.assertFalse(bad_report["ok"])
+
+    def test_thread_link_parsing_and_windows_path_helpers(self) -> None:
+        cloud_th = {
+            "threadId": "1b8dca8d-0cc5-43df-9379-67d2c87a50b9",
+            "link": "https://app.t3.codes/threads/2a8f3708-e028-4ca9-aa44-90c8efd6cca5/1b8dca8d-0cc5-43df-9379-67d2c87a50b9",
+        }
+        env_id, tid = parse_t3_thread_link(cloud_th)
+        self.assertEqual(env_id, "2a8f3708-e028-4ca9-aa44-90c8efd6cca5")
+        self.assertEqual(tid, "1b8dca8d-0cc5-43df-9379-67d2c87a50b9")
+
+        links_unconfigured = build_thread_links(cloud_th, "")
+        self.assertEqual(
+            links_unconfigured["localPath"],
+            "/2a8f3708-e028-4ca9-aa44-90c8efd6cca5/1b8dca8d-0cc5-43df-9379-67d2c87a50b9",
+        )
+        self.assertEqual(
+            links_unconfigured["desktopLink"],
+            "t3code://threads/2a8f3708-e028-4ca9-aa44-90c8efd6cca5/1b8dca8d-0cc5-43df-9379-67d2c87a50b9",
+        )
+        self.assertEqual(links_unconfigured["webLink"], "")
+
+        links_configured = build_thread_links(cloud_th, "http://127.0.0.1:3773/")
+        self.assertEqual(
+            links_configured["webLink"],
+            "http://127.0.0.1:3773/2a8f3708-e028-4ca9-aa44-90c8efd6cca5/1b8dca8d-0cc5-43df-9379-67d2c87a50b9",
+        )
+
+        self.assertTrue(has_path_separator("C:\\code\\demo"))
+        self.assertTrue(has_path_separator("/tmp/demo"))
+        self.assertFalse(has_path_separator("t3"))
+        self.assertEqual(extract_project_name("C:\\code\\demo\\"), "demo")
+        self.assertEqual(extract_project_name("/Users/dev/myproj"), "myproj")
 
 
 if __name__ == "__main__":

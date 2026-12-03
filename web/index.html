@@ -34,7 +34,7 @@
       line-height: 1.5;
     }
     .container {
-      max-width: 1040px;
+      max-width: 1080px;
       margin: 0 auto;
       padding: 16px;
     }
@@ -52,6 +52,7 @@
       display: flex;
       align-items: center;
       gap: 10px;
+      flex-wrap: wrap;
     }
     .brand h1 {
       margin: 0;
@@ -94,18 +95,19 @@
       color: var(--danger);
     }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .tabs {
+    .tabs, .filter-bar {
       display: flex;
       gap: 8px;
-      margin-bottom: 16px;
+      margin-bottom: 14px;
       flex-wrap: wrap;
     }
-    .tab-btn {
-      padding: 8px 14px;
+    .tab-btn, .filter-btn {
+      padding: 7px 14px;
       border-radius: 999px;
       background: var(--panel);
     }
-    .tab-btn.active {
+    .filter-btn { font-size: 12px; padding: 5px 12px; }
+    .tab-btn.active, .filter-btn.active {
       background: var(--primary-soft);
       border-color: var(--primary);
       color: #a8c7ff;
@@ -119,10 +121,10 @@
       font-family: var(--font-mono);
       font-weight: 600;
     }
-    .pill-critical, .pill-high, .pill-failed { background: var(--danger-soft); color: var(--danger); }
-    .pill-ambiguity, .pill-waiting, .pill-circuit_breaker { background: var(--warn-soft); color: var(--warn); }
-    .pill-running, .pill-completed { background: var(--ok-soft); color: var(--ok); }
-    .pill-idle, .pill-tier1_auto { background: var(--primary-soft); color: #9fc0ff; }
+    .pill-critical, .pill-high, .pill-failed, .pill-P0 { background: var(--danger-soft); color: var(--danger); }
+    .pill-ambiguity, .pill-waiting, .pill-waiting_human, .pill-circuit_breaker, .pill-P1 { background: var(--warn-soft); color: var(--warn); }
+    .pill-running, .pill-completed, .pill-done { background: var(--ok-soft); color: var(--ok); }
+    .pill-idle, .pill-queued, .pill-tier1_auto, .pill-P2, .pill-cancelled { background: var(--primary-soft); color: #9fc0ff; }
     .pill-tier2_human { background: var(--warn-soft); color: var(--warn); }
     .card {
       background: var(--panel);
@@ -154,6 +156,7 @@
       color: #d3dbe8;
       margin: 8px 0 12px;
       white-space: pre-wrap;
+      word-break: break-word;
     }
     .options-grid {
       display: flex;
@@ -179,7 +182,7 @@
       font-size: 12px;
       color: var(--muted);
     }
-    input[type="text"], input[type="password"], textarea, select {
+    input[type="text"], input[type="number"], input[type="password"], textarea, select {
       width: 100%;
       background: var(--bg);
       color: var(--text);
@@ -189,13 +192,18 @@
       font-family: inherit;
       font-size: 13px;
     }
-    textarea { min-height: 64px; resize: vertical; }
+    textarea { min-height: 76px; resize: vertical; }
     .row {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
       align-items: center;
       margin-top: 10px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
     }
     .tree-node {
       border-left: 2px solid var(--border);
@@ -269,7 +277,9 @@
     .modal-backdrop.open { display: flex; }
     .modal {
       width: 100%;
-      max-width: 520px;
+      max-width: 560px;
+      max-height: 90vh;
+      overflow-y: auto;
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 12px;
@@ -278,10 +288,24 @@
     .modal h2 { margin: 0 0 12px; font-size: 16px; }
     .field { margin-bottom: 10px; }
     .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-    @media (max-width: 600px) {
+    .proj-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      margin-bottom: 6px;
+    }
+    details { margin-bottom: 10px; }
+    summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+    @media (max-width: 640px) {
       .container { padding: 10px; }
       header { gap: 8px; }
       .brand h1 { font-size: 16px; }
+      .grid-2 { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -293,8 +317,9 @@
         <span id="statusSummary" class="stats">加载中...</span>
       </div>
       <div class="actions">
-        <a id="openT3RootLink" class="btn-link" href="/" target="_blank" rel="noopener">打开 T3 Code</a>
-        <button id="newGoalBtn" class="primary" type="button">+ 新建统筹目标</button>
+        <a id="openT3RootLink" class="btn-link" href="http://127.0.0.1:3773" target="_blank" rel="noopener">打开 T3 Code</a>
+        <button id="newGoalBtn" class="primary" type="button">+ 新建任务</button>
+        <button id="settingsBtn" type="button">⚙ 设置</button>
         <button id="autoRefreshBtn" type="button">自动刷新: 开</button>
         <button id="refreshBtn" type="button">立即刷新</button>
       </div>
@@ -304,6 +329,7 @@
 
     <div class="tabs">
       <button id="tabNeeds" class="tab-btn active" type="button">待我拍板 (0)</button>
+      <button id="tabTasks" class="tab-btn" type="button">任务池 (0)</button>
       <button id="tabFleet" class="tab-btn" type="button">运行舰队 (0)</button>
       <button id="tabDecisions" class="tab-btn" type="button">决策账本</button>
     </div>
@@ -311,28 +337,109 @@
     <main id="mainContent"></main>
   </div>
 
-  <!-- New Goal Modal -->
+  <!-- New Task / Orchestrator Goal Modal -->
   <div id="newGoalModal" class="modal-backdrop">
     <div class="modal">
-      <h2>发起新统筹目标</h2>
-      <div class="field">
-        <label for="goalProject">目标项目</label>
-        <select id="goalProject"></select>
+      <h2>新建统筹任务</h2>
+      <div class="grid-2">
+        <div class="field">
+          <label for="goalProject">目标项目</label>
+          <select id="goalProject"></select>
+        </div>
+        <div class="field">
+          <label for="goalPriority">优先级</label>
+          <select id="goalPriority">
+            <option value="P1">P1 · 常规</option>
+            <option value="P0">P0 · 紧急</option>
+            <option value="P2">P2 · 低优</option>
+          </select>
+        </div>
+      </div>
+      <div id="newProjInline" class="field" style="display:none;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);">
+        <div class="field">
+          <label for="newGoalProjPath">本地项目目录绝对路径（自动注册并初始化 .orchestrator）</label>
+          <input id="newGoalProjPath" type="text" placeholder="/path/to/your-project 或 C:\code\myproj" />
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label for="newGoalProjName">项目别名（可选）</label>
+          <input id="newGoalProjName" type="text" placeholder="myproj" />
+        </div>
       </div>
       <div class="field">
-        <label for="goalTitle">标题（可选）</label>
-        <input id="goalTitle" type="text" placeholder="简短标题，例如：重构鉴权模块" />
+        <label for="goalTitle">任务标题（可选）</label>
+        <input id="goalTitle" type="text" placeholder="例如：重构鉴权模块并补单测" />
       </div>
       <div class="field">
-        <label for="goalText">统筹目标描述</label>
-        <textarea id="goalText" placeholder="描述最终目标与约束，统筹 Agent 会自动拆解并派发子线程..."></textarea>
+        <label for="goalText">任务目标与验收要求</label>
+        <textarea id="goalText" placeholder="描述最终目标与约束，统筹 Agent 会拆解并派发子线程..."></textarea>
       </div>
+      <details>
+        <summary>高级执行参数（可选：指定 Provider / Model / Worktree）</summary>
+        <div class="grid-2" style="margin-top:8px;">
+          <div class="field">
+            <label for="goalProvider">Provider（留空用项目默认）</label>
+            <input id="goalProvider" type="text" placeholder="如 codex / claude / antigravity" />
+          </div>
+          <div class="field">
+            <label for="goalModel">Model（留空用默认）</label>
+            <input id="goalModel" type="text" placeholder="如 gpt-5-codex" />
+          </div>
+          <div class="field">
+            <label for="goalWorktree">Worktree 基线分支（可选）</label>
+            <input id="goalWorktree" type="text" placeholder="如 main" />
+          </div>
+          <div class="field">
+            <label for="goalBranch">新建分支名（可选）</label>
+            <input id="goalBranch" type="text" placeholder="如 feat/auth-refactor" />
+          </div>
+        </div>
+      </details>
       <div class="field">
         <label><input id="goalOrchCheck" type="checkbox" checked /> 注入统筹政策与历史决策（推荐）</label>
       </div>
       <div class="row" style="justify-content:flex-end;">
         <button id="cancelGoalBtn" type="button">取消</button>
-        <button id="submitGoalBtn" class="primary" type="button">启动统筹线程</button>
+        <button id="queueTaskBtn" type="button">仅加入任务池</button>
+        <button id="submitGoalBtn" class="primary" type="button">立即派给统筹</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings & Projects Modal -->
+  <div id="settingsModal" class="modal-backdrop">
+    <div class="modal">
+      <h2>设置与项目管理</h2>
+      <div class="field">
+        <label for="setT3WebUrl">T3 Code Web 地址（留空则自动同主机指向 :3773 或同域反代）</label>
+        <input id="setT3WebUrl" type="text" placeholder="例如 http://127.0.0.1:3773 或 https://t3.example.com" />
+      </div>
+      <div class="field">
+        <label for="setT3WebPort">T3 Code 本地默认端口</label>
+        <input id="setT3WebPort" type="number" min="1" max="65535" value="3773" />
+      </div>
+      <div class="row" style="justify-content:flex-end;margin-bottom:14px;">
+        <button id="saveSettingsBtn" class="primary" type="button">保存地址配置</button>
+      </div>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+      <div class="card-title" style="margin-bottom:8px;">已注册项目</div>
+      <div id="settingsProjectList"></div>
+
+      <div class="field" style="margin-top:10px;">
+        <label for="addProjPathInput">添加本地项目目录（自动初始化 .orchestrator 模板）</label>
+        <input id="addProjPathInput" type="text" placeholder="/path/to/project 或 C:\code\project" />
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <input id="addProjNameInput" type="text" placeholder="项目别名（可选）" />
+        </div>
+        <div class="field">
+          <button id="addProjSubmitBtn" type="button" style="width:100%;justify-content:center;">+ 注册并初始化</button>
+        </div>
+      </div>
+
+      <div class="row" style="justify-content:flex-end;">
+        <button id="closeSettingsBtn" type="button">关闭</button>
       </div>
     </div>
   </div>
@@ -356,9 +463,11 @@
   <script>
     (function () {
       const API_BASE = window.location.pathname.startsWith("/inbox") ? "/inbox/api" : "/api";
+      const NEW_PROJ_SENTINEL = "__new_project__";
 
       const state = {
         tab: "needs",
+        taskFilter: "all",
         autoRefresh: true,
         overview: null,
         decisions: [],
@@ -389,6 +498,29 @@
           else node.appendChild(ch);
         });
         return node;
+      }
+
+      function baseName(rawPath) {
+        if (!rawPath) return "-";
+        const parts = String(rawPath).split(/[\\/]+/).filter(Boolean);
+        return parts.length ? parts[parts.length - 1] : rawPath;
+      }
+
+      function resolveT3BaseUrl(ov) {
+        if (ov && ov.t3WebBaseUrl) return String(ov.t3WebBaseUrl).replace(/\/+$/, "");
+        const port = String((ov && ov.t3WebPort) || 3773);
+        const isStandardProxyPort = window.location.port === "" || window.location.port === "80" || window.location.port === "443";
+        if (window.location.pathname.startsWith("/inbox") && isStandardProxyPort) {
+          return window.location.origin;
+        }
+        return window.location.protocol + "//" + window.location.hostname + ":" + port;
+      }
+
+      function resolveThreadWebUrl(th, ov) {
+        if (th && th.webLink) return th.webLink;
+        const base = resolveT3BaseUrl(ov);
+        if (th && th.localPath) return base + th.localPath;
+        return base;
       }
 
       async function apiFetch(path, options) {
@@ -434,6 +566,7 @@
         const active = document.activeElement;
         if (active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return true;
         if (document.getElementById("newGoalModal").classList.contains("open")) return true;
+        if (document.getElementById("settingsModal").classList.contains("open")) return true;
         if (document.getElementById("authModal").classList.contains("open")) return true;
         return false;
       }
@@ -465,28 +598,49 @@
 
       function renderHeaderAndTabs() {
         const ov = state.overview;
-        const t3RootLink = document.getElementById("openT3RootLink");
-        t3RootLink.href = (ov && ov.t3WebBaseUrl) ? ov.t3WebBaseUrl : "/";
+        document.getElementById("openT3RootLink").href = resolveT3BaseUrl(ov);
 
         if (!ov) return;
         const escs = ov.escalations || [];
         const nativePend = ov.nativePendingThreads || [];
         const needsCount = escs.length + nativePend.length;
+        const tasks = ov.tasks || [];
+        const activeTasks = tasks.filter((t) => ["queued", "running", "waiting_human"].includes(t.status)).length;
         const threads = ov.threads || [];
 
         document.getElementById("statusSummary").textContent =
           "项目 " + (ov.projects || []).length +
+          " · 活跃任务 " + activeTasks +
           " · 线程 " + threads.length +
-          " · 已人工拍板 " + (ov.resolvedCount || 0);
+          " · 已拍板 " + (ov.resolvedCount || 0);
 
         const tabNeeds = document.getElementById("tabNeeds");
+        const tabTasks = document.getElementById("tabTasks");
         const tabFleet = document.getElementById("tabFleet");
         const tabDec = document.getElementById("tabDecisions");
         tabNeeds.textContent = "待我拍板 (" + needsCount + ")";
+        tabTasks.textContent = "任务池 (" + tasks.length + ")";
         tabFleet.textContent = "运行舰队 (" + threads.length + ")";
         tabNeeds.classList.toggle("active", state.tab === "needs");
+        tabTasks.classList.toggle("active", state.tab === "tasks");
         tabFleet.classList.toggle("active", state.tab === "fleet");
         tabDec.classList.toggle("active", state.tab === "decisions");
+      }
+
+      function makeThreadOpenLinks(thOrTask, ov) {
+        const webHref = resolveThreadWebUrl(thOrTask, ov);
+        const items = [];
+        if (webHref && (thOrTask.localPath || thOrTask.webLink)) {
+          items.push(
+            el("a", { className: "btn-link", href: webHref, target: "_blank", rel: "noopener", textContent: "在 T3 Web 打开" })
+          );
+        }
+        if (thOrTask.desktopLink) {
+          items.push(
+            el("a", { className: "btn-link", href: thOrTask.desktopLink, textContent: "桌面端打开" })
+          );
+        }
+        return items;
       }
 
       function renderNeedsTab(root) {
@@ -508,14 +662,16 @@
             id: esc.id,
             className: "card" + (isHighlighted ? " card-highlight" : ""),
           });
-          const projName = esc.project_path ? esc.project_path.split("/").filter(Boolean).pop() : "-";
-          const header = el("div", { className: "card-header" }, [
-            el("div", { className: "row", style: "margin-top:0;" }, [
-              el("span", { className: "pill pill-" + (esc.risk_level || "ambiguity"), textContent: esc.risk_level || "ambiguity" }),
-              el("span", { className: "meta", textContent: esc.id + " · " + projName + " · " + formatAge(esc.created_at) }),
-            ]),
-          ]);
-          card.appendChild(header);
+          const projName = baseName(esc.project_path);
+          const taskBadge = esc.task_id ? (" · " + esc.task_id) : "";
+          card.appendChild(
+            el("div", { className: "card-header" }, [
+              el("div", { className: "row", style: "margin-top:0;" }, [
+                el("span", { className: "pill pill-" + (esc.risk_level || "ambiguity"), textContent: esc.risk_level || "ambiguity" }),
+                el("span", { className: "meta", textContent: esc.id + taskBadge + " · " + projName + " · " + formatAge(esc.created_at) }),
+              ]),
+            ])
+          );
           card.appendChild(el("div", { className: "card-title", textContent: esc.title }));
           if (esc.summary) {
             card.appendChild(el("div", { className: "summary", textContent: esc.summary }));
@@ -530,18 +686,19 @@
             const isSel = state.selectedOptions[esc.id] === opt.key;
             const isRec = esc.recommended && esc.recommended === opt.key;
             const labelText = (isRec ? "★ " : "") + opt.key + ") " + opt.label + (isRec ? "（推荐）" : "");
-            const btn = el("button", {
-              type: "button",
-              className: "opt-btn" + (isSel ? " selected" : ""),
-              onClick: () => {
-                state.selectedOptions[esc.id] = opt.key;
-                render();
-              },
-            }, [
-              el("span", { textContent: labelText }),
-              opt.detail ? el("span", { className: "opt-detail", textContent: opt.detail }) : null,
-            ]);
-            optGrid.appendChild(btn);
+            optGrid.appendChild(
+              el("button", {
+                type: "button",
+                className: "opt-btn" + (isSel ? " selected" : ""),
+                onClick: () => {
+                  state.selectedOptions[esc.id] = opt.key;
+                  render();
+                },
+              }, [
+                el("span", { textContent: labelText }),
+                opt.detail ? el("span", { className: "opt-detail", textContent: opt.detail }) : null,
+              ])
+            );
           });
           card.appendChild(optGrid);
 
@@ -553,7 +710,7 @@
           });
           const noteInput = el("input", {
             type: "text",
-            placeholder: "补充说明（可选，将一并写入决策账本并回传统筹线程）",
+            placeholder: "补充说明（可选，将写入决策账本并回传统筹线程）",
             value: state.notesByEsc[esc.id] || "",
             onInput: (ev) => { state.notesByEsc[esc.id] = ev.target.value; },
           });
@@ -561,8 +718,6 @@
           card.appendChild(el("div", { className: "field" }, [noteInput]));
 
           const matchingThread = (ov.threads || []).find((t) => t.threadId === esc.thread_id);
-          const openLink = matchingThread && matchingThread.webLink ? matchingThread.webLink : "";
-
           const actionRow = el("div", { className: "row" }, [
             el("button", {
               type: "button",
@@ -602,9 +757,7 @@
                 }
               },
             }),
-            openLink
-              ? el("a", { className: "btn-link", href: openLink, target: "_blank", rel: "noopener", textContent: "在 T3 Code 打开" })
-              : null,
+            ...(matchingThread ? makeThreadOpenLinks(matchingThread, ov) : []),
           ]);
           card.appendChild(actionRow);
           root.appendChild(card);
@@ -613,24 +766,133 @@
         if (nativePend.length > 0) {
           root.appendChild(el("div", { className: "card-title", style: "margin:14px 0 8px;", textContent: "兜底告警：原生 T3 线程阻塞请求" }));
           nativePend.forEach((th) => {
-            const card = el("div", { className: "card" }, [
-              el("div", { className: "card-header" }, [
-                el("span", { className: "pill pill-waiting", textContent: "pendingReq=" + (th.pendingRequestCount || 0) }),
-                el("span", { className: "meta", textContent: (th.threadId || "").slice(0, 8) + " · " + (th._projectName || "") }),
-              ]),
-              el("div", { className: "card-title", textContent: th.title || "(untitled)" }),
-              el("div", { className: "row" }, [
-                th.webLink
-                  ? el("a", { className: "btn-link", href: th.webLink, target: "_blank", rel: "noopener", textContent: "前往 T3 Code Web 处理" })
-                  : null,
-              ]),
-            ]);
-            root.appendChild(card);
+            root.appendChild(
+              el("div", { className: "card" }, [
+                el("div", { className: "card-header" }, [
+                  el("span", { className: "pill pill-waiting", textContent: "pendingReq=" + (th.pendingRequestCount || 0) }),
+                  el("span", { className: "meta", textContent: (th.threadId || "").slice(0, 8) + " · " + (th._projectName || "") }),
+                ]),
+                el("div", { className: "card-title", textContent: th.title || "(untitled)" }),
+                el("div", { className: "row" }, makeThreadOpenLinks(th, ov)),
+              ])
+            );
           });
         }
       }
 
-      function renderTreeNode(node, isRoot) {
+      function renderTasksTab(root) {
+        const ov = state.overview;
+        const allTasks = ov.tasks || [];
+        const filters = [
+          ["all", "全部"],
+          ["queued", "待派发"],
+          ["running", "执行中"],
+          ["waiting_human", "待拍板"],
+          ["done", "已完成"],
+        ];
+        const bar = el("div", { className: "filter-bar" }, filters.map(([val, label]) =>
+          el("button", {
+            type: "button",
+            className: "filter-btn" + (state.taskFilter === val ? " active" : ""),
+            textContent: label,
+            onClick: () => { state.taskFilter = val; render(); },
+          })
+        ));
+        root.appendChild(bar);
+
+        const filtered = state.taskFilter === "all"
+          ? allTasks
+          : allTasks.filter((t) => t.status === state.taskFilter);
+
+        if (filtered.length === 0) {
+          root.appendChild(el("div", { className: "empty", textContent: "暂无任务。点击右上角「+ 新建任务」即可加入任务池或立即派给统筹。" }));
+          return;
+        }
+
+        filtered.forEach((task) => {
+          const projName = baseName(task.project_path);
+          const metaParts = [task.id, projName, formatAge(task.updated_at)];
+          if (task.thread_id) metaParts.push("thread=" + task.thread_id.slice(0, 6));
+          if (task.threadStatus) metaParts.push("t3=" + task.threadStatus);
+
+          const actions = [];
+          if (task.status === "queued" || task.status === "failed") {
+            actions.push(
+              el("button", {
+                type: "button",
+                className: "primary",
+                textContent: "派给统筹",
+                onClick: async () => {
+                  try {
+                    await apiFetch("/tasks/" + encodeURIComponent(task.id) + "/dispatch", {
+                      method: "POST",
+                      body: JSON.stringify({ orchestrator: true }),
+                    });
+                    await refreshAll();
+                  } catch (err) {
+                    showBanner(err.message);
+                  }
+                },
+              })
+            );
+          }
+          if (task.status !== "done") {
+            actions.push(
+              el("button", {
+                type: "button",
+                textContent: "标记完成",
+                onClick: async () => {
+                  try {
+                    await apiFetch("/tasks/" + encodeURIComponent(task.id) + "/status", {
+                      method: "POST",
+                      body: JSON.stringify({ status: "done" }),
+                    });
+                    await refreshAll();
+                  } catch (err) {
+                    showBanner(err.message);
+                  }
+                },
+              })
+            );
+          }
+          actions.push(...makeThreadOpenLinks(task, ov));
+          actions.push(
+            el("button", {
+              type: "button",
+              className: "danger",
+              textContent: "删除",
+              onClick: async () => {
+                try {
+                  await apiFetch("/tasks/" + encodeURIComponent(task.id) + "/delete", {
+                    method: "POST",
+                    body: JSON.stringify({}),
+                  });
+                  await refreshAll();
+                } catch (err) {
+                  showBanner(err.message);
+                }
+              },
+            })
+          );
+
+          root.appendChild(
+            el("div", { className: "card" }, [
+              el("div", { className: "card-header" }, [
+                el("div", { className: "row", style: "margin-top:0;" }, [
+                  el("span", { className: "pill pill-" + task.priority, textContent: task.priority }),
+                  el("span", { className: "pill pill-" + task.status, textContent: task.status }),
+                ]),
+                el("span", { className: "meta", textContent: metaParts.join(" · ") }),
+              ]),
+              el("div", { className: "card-title", textContent: task.title }),
+              task.goal !== task.title ? el("div", { className: "summary", textContent: task.goal }) : null,
+              el("div", { className: "row" }, actions),
+            ])
+          );
+        });
+      }
+
+      function renderTreeNode(node, isRoot, ov) {
         const th = node.thread;
         const wrapper = el("div", { className: isRoot ? "" : "tree-node" });
         const row = el("div", {
@@ -667,9 +929,7 @@
           drawer.appendChild(
             el("div", { className: "card-header" }, [
               el("span", { className: "meta", textContent: "branch=" + (dth.branch || "-") + " · pendingReq=" + (dth.pendingRequestCount || 0) }),
-              dth.webLink
-                ? el("a", { className: "btn-link", href: dth.webLink, target: "_blank", rel: "noopener", textContent: "在 T3 Code 打开" })
-                : null,
+              el("div", { className: "row", style: "margin-top:0;" }, makeThreadOpenLinks(dth, ov)),
             ])
           );
           (detail.messages || []).forEach((m) => {
@@ -701,24 +961,25 @@
               }
             },
           });
-          drawer.appendChild(el("div", { className: "row" }, [el("div", { style: "flex:1;", }, [steerInput]), sendBtn]));
+          drawer.appendChild(el("div", { className: "row" }, [el("div", { style: "flex:1;" }, [steerInput]), sendBtn]));
           wrapper.appendChild(drawer);
         }
 
         (node.children || []).forEach((ch) => {
-          wrapper.appendChild(renderTreeNode(ch, false));
+          wrapper.appendChild(renderTreeNode(ch, false, ov));
         });
         return wrapper;
       }
 
       function renderFleetTab(root) {
-        const tree = (state.overview && state.overview.tree) || [];
+        const ov = state.overview;
+        const tree = (ov && ov.tree) || [];
         if (tree.length === 0) {
-          root.appendChild(el("div", { className: "empty", textContent: "暂无运行或历史线程。请先用 `t3ctl init-project` 注册项目或点击右上角新建目标。" }));
+          root.appendChild(el("div", { className: "empty", textContent: "暂无运行或历史线程。请点击右上角「⚙ 设置」注册项目或「+ 新建任务」启动。" }));
           return;
         }
         tree.forEach((node) => {
-          root.appendChild(el("div", { style: "margin-bottom:10px;" }, [renderTreeNode(node, true)]));
+          root.appendChild(el("div", { style: "margin-bottom:10px;" }, [renderTreeNode(node, true, ov)]));
         });
       }
 
@@ -732,12 +993,9 @@
           },
         }, [
           el("option", { value: "", textContent: "全部项目" }),
-          ...projects.map((p) => el("option", {
-            value: p.path,
-            textContent: p.name,
-            selected: state.decisionFilterProject === p.path ? "selected" : null,
-          })),
+          ...projects.map((p) => el("option", { value: p.path, textContent: p.name })),
         ]);
+        sel.value = state.decisionFilterProject;
         root.appendChild(sel);
 
         const list = state.decisions || [];
@@ -759,17 +1017,108 @@
         });
       }
 
+      function renderSettingsProjects() {
+        const listEl = document.getElementById("settingsProjectList");
+        listEl.textContent = "";
+        const projects = (state.overview && state.overview.projects) || [];
+        if (projects.length === 0) {
+          listEl.appendChild(el("div", { className: "stats", textContent: "暂无已注册项目。" }));
+          return;
+        }
+        projects.forEach((p) => {
+          listEl.appendChild(
+            el("div", { className: "proj-item" }, [
+              el("div", {}, [
+                el("strong", { textContent: p.name }),
+                el("div", { className: "meta", textContent: p.path }),
+              ]),
+              el("button", {
+                type: "button",
+                className: "danger",
+                textContent: "移除",
+                onClick: async () => {
+                  try {
+                    await apiFetch("/projects/remove", {
+                      method: "POST",
+                      body: JSON.stringify({ target: p.path }),
+                    });
+                    await refreshAll();
+                    renderSettingsProjects();
+                  } catch (err) {
+                    showBanner(err.message);
+                  }
+                },
+              }),
+            ])
+          );
+        });
+      }
+
+      function populateGoalProjects() {
+        const select = document.getElementById("goalProject");
+        select.textContent = "";
+        const projects = (state.overview && state.overview.projects) || [];
+        projects.forEach((p) => {
+          select.appendChild(el("option", { value: p.path, textContent: p.name + " (" + p.path + ")" }));
+        });
+        if (projects.length === 0) {
+          select.appendChild(el("option", { value: "", textContent: "(默认当前工作目录)" }));
+        }
+        select.appendChild(el("option", { value: NEW_PROJ_SENTINEL, textContent: "+ 输入新的本地项目目录..." }));
+        if (projects.length === 0) {
+          select.value = NEW_PROJ_SENTINEL;
+        }
+        document.getElementById("newProjInline").style.display = select.value === NEW_PROJ_SENTINEL ? "block" : "none";
+      }
+
+      async function submitTask(dispatchNow) {
+        const goal = document.getElementById("goalText").value.trim();
+        if (!goal) { showBanner("任务目标不能为空"); return; }
+        const selVal = document.getElementById("goalProject").value;
+        const payload = {
+          project: selVal === NEW_PROJ_SENTINEL ? "" : selVal,
+          projectPath: selVal === NEW_PROJ_SENTINEL ? document.getElementById("newGoalProjPath").value.trim() : "",
+          projectName: selVal === NEW_PROJ_SENTINEL ? document.getElementById("newGoalProjName").value.trim() : "",
+          priority: document.getElementById("goalPriority").value,
+          title: document.getElementById("goalTitle").value.trim(),
+          goal,
+          provider: document.getElementById("goalProvider").value.trim(),
+          model: document.getElementById("goalModel").value.trim(),
+          worktree: document.getElementById("goalWorktree").value.trim(),
+          branch: document.getElementById("goalBranch").value.trim(),
+          orchestrator: document.getElementById("goalOrchCheck").checked,
+          dispatchNow,
+        };
+        if (selVal === NEW_PROJ_SENTINEL && !payload.projectPath) {
+          showBanner("请输入新项目的本地目录路径");
+          return;
+        }
+        try {
+          await apiFetch("/tasks", { method: "POST", body: JSON.stringify(payload) });
+          ["goalText", "goalTitle", "newGoalProjPath", "newGoalProjName", "goalProvider", "goalModel", "goalWorktree", "goalBranch"].forEach((id) => {
+            document.getElementById(id).value = "";
+          });
+          document.getElementById("newGoalModal").classList.remove("open");
+          state.tab = dispatchNow ? "fleet" : "tasks";
+          await refreshAll();
+        } catch (err) {
+          showBanner(err.message);
+        }
+      }
+
       function render() {
         renderHeaderAndTabs();
         const root = document.getElementById("mainContent");
         root.textContent = "";
         if (!state.overview) return;
         if (state.tab === "needs") renderNeedsTab(root);
+        else if (state.tab === "tasks") renderTasksTab(root);
         else if (state.tab === "fleet") renderFleetTab(root);
         else renderDecisionsTab(root);
       }
 
       document.getElementById("tabNeeds").addEventListener("click", () => { state.tab = "needs"; render(); });
+      document.getElementById("tabTasks").addEventListener("click", () => { state.tab = "tasks"; render(); });
       document.getElementById("tabFleet").addEventListener("click", () => { state.tab = "fleet"; render(); });
       document.getElementById("tabDecisions").addEventListener("click", async () => {
         state.tab = "decisions";
@@ -782,38 +1131,59 @@
         document.getElementById("autoRefreshBtn").textContent = "自动刷新: " + (state.autoRefresh ? "开" : "关");
       });
 
+      document.getElementById("goalProject").addEventListener("change", (ev) => {
+        document.getElementById("newProjInline").style.display = ev.target.value === NEW_PROJ_SENTINEL ? "block" : "none";
+      });
+
       document.getElementById("newGoalBtn").addEventListener("click", () => {
-        const select = document.getElementById("goalProject");
-        select.textContent = "";
-        const projects = (state.overview && state.overview.projects) || [];
-        if (projects.length === 0) {
-          select.appendChild(el("option", { value: "", textContent: "(默认当前工作目录)" }));
-        } else {
-          projects.forEach((p) => select.appendChild(el("option", { value: p.path, textContent: p.name + " (" + p.path + ")" })));
-        }
+        populateGoalProjects();
         document.getElementById("newGoalModal").classList.add("open");
       });
       document.getElementById("cancelGoalBtn").addEventListener("click", () => {
         document.getElementById("newGoalModal").classList.remove("open");
       });
-      document.getElementById("submitGoalBtn").addEventListener("click", async () => {
-        const goal = document.getElementById("goalText").value.trim();
-        if (!goal) { showBanner("目标描述不能为空"); return; }
+      document.getElementById("queueTaskBtn").addEventListener("click", () => submitTask(false));
+      document.getElementById("submitGoalBtn").addEventListener("click", () => submitTask(true));
+
+      document.getElementById("settingsBtn").addEventListener("click", () => {
+        const ov = state.overview || {};
+        document.getElementById("setT3WebUrl").value = ov.t3WebBaseUrl || "";
+        document.getElementById("setT3WebUrl").placeholder = "自动探测: " + resolveT3BaseUrl(ov);
+        document.getElementById("setT3WebPort").value = String(ov.t3WebPort || 3773);
+        renderSettingsProjects();
+        document.getElementById("settingsModal").classList.add("open");
+      });
+      document.getElementById("closeSettingsBtn").addEventListener("click", () => {
+        document.getElementById("settingsModal").classList.remove("open");
+      });
+      document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
         try {
-          await apiFetch("/threads/start", {
+          await apiFetch("/settings", {
             method: "POST",
             body: JSON.stringify({
-              project: document.getElementById("goalProject").value,
-              title: document.getElementById("goalTitle").value.trim(),
-              goal,
-              orchestrator: document.getElementById("goalOrchCheck").checked,
+              t3WebBaseUrl: document.getElementById("setT3WebUrl").value.trim(),
+              t3WebPort: Number(document.getElementById("setT3WebPort").value || 3773),
             }),
           });
-          document.getElementById("goalText").value = "";
-          document.getElementById("goalTitle").value = "";
-          document.getElementById("newGoalModal").classList.remove("open");
-          state.tab = "fleet";
           await refreshAll();
+          document.getElementById("settingsModal").classList.remove("open");
+        } catch (err) {
+          showBanner(err.message);
+        }
+      });
+      document.getElementById("addProjSubmitBtn").addEventListener("click", async () => {
+        const path = document.getElementById("addProjPathInput").value.trim();
+        const name = document.getElementById("addProjNameInput").value.trim();
+        if (!path) { showBanner("请输入项目目录路径"); return; }
+        try {
+          await apiFetch("/projects", {
+            method: "POST",
+            body: JSON.stringify({ path, name, initTemplates: true }),
+          });
+          document.getElementById("addProjPathInput").value = "";
+          document.getElementById("addProjNameInput").value = "";
+          await refreshAll();
+          renderSettingsProjects();
         } catch (err) {
           showBanner(err.message);
         }

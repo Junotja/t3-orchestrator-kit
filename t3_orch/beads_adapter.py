@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .config import has_path_separator
+
 
 INSTALL_HINT = "Install Beads via `brew install beads` and run `bd init` in the project."
 
@@ -21,7 +23,7 @@ class BeadsAdapter:
         self.timeout_s = timeout_s
 
     def _resolve_bin(self) -> str | None:
-        if "/" in self.bd_bin:
+        if has_path_separator(self.bd_bin):
             candidate = Path(self.bd_bin).expanduser()
             return str(candidate) if candidate.is_file() else None
         return shutil.which(self.bd_bin)
@@ -47,20 +49,23 @@ class BeadsAdapter:
         }
 
     def _run_bd(self, project_path: str, args: list[str], expect_json: bool = True) -> dict[str, Any]:
-        if not self.is_available():
+        resolved_bin = self._resolve_bin()
+        if not resolved_bin:
             return self._unavailable(initialized=self.is_initialized(project_path))
         if not project_path or not Path(project_path).is_dir():
             return self._unavailable(initialized=False, error=f"Project path does not exist: {project_path}")
         if args[:1] != ["init"] and not self.is_initialized(project_path):
             return self._unavailable(initialized=False, error="Beads not initialized in project (.beads missing)")
 
-        cmd = [self.bd_bin, *args]
+        cmd = [resolved_bin, *args]
         try:
             proc = subprocess.run(
                 cmd,
                 cwd=project_path,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=self.timeout_s,
                 check=False,
             )

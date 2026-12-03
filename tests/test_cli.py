@@ -214,6 +214,68 @@ class TestCLI(unittest.TestCase):
         self.assertIn("[PASS] t3_binary", doc_res.stdout)
         self.assertIn("[PASS] t3_thread_show_schema", doc_res.stdout)
 
+        # CLI Task queue + CLI Dual-Channel Gate workflow
+        t_add = self._run_cli("task", "add", "Add billing webhook", "--project", "demo", "--priority", "P0")
+        self.assertEqual(t_add.returncode, 0, msg=t_add.stderr)
+        self.assertIn("task-0002", t_add.stdout)  # task-0001 was created by `t3ctl run` above
+
+        t_disp = self._run_cli("task", "dispatch", "task-0002")
+        self.assertEqual(t_disp.returncode, 0, msg=t_disp.stderr)
+        self.assertIn("task-0002 -> thread cccc3333", t_disp.stdout)
+
+        g_pol = self._run_cli("gate", "policy", "--project", "demo", "--json")
+        self.assertEqual(g_pol.returncode, 0, msg=g_pol.stderr)
+        self.assertIn("Tier 0", g_pol.stdout)
+
+        g_dec = self._run_cli(
+            "gate",
+            "decision",
+            "--project",
+            "demo",
+            "--topic",
+            "Webhook retry",
+            "--choice",
+            "Exponential backoff",
+            "--rationale",
+            "Matches policy",
+        )
+        self.assertEqual(g_dec.returncode, 0, msg=g_dec.stderr)
+        self.assertIn("Recorded dec-", g_dec.stdout)
+
+        g_esc = self._run_cli(
+            "gate",
+            "escalate",
+            "--project",
+            "demo",
+            "--task",
+            "task-0002",
+            "--title",
+            "Enable billing webhook in prod?",
+            "--summary",
+            "Sends live customer events.",
+            "--option",
+            "A:Enable shadow mode:Log only first",
+            "--option",
+            "B:Enable live:Immediate dispatch",
+            "--recommended",
+            "A",
+            "--risk",
+            "critical",
+        )
+        self.assertEqual(g_esc.returncode, 0, msg=g_esc.stderr)
+        self.assertIn("esc-0002", g_esc.stdout)
+        # Auto-bound thread_id from task-0002!
+        self.assertIn("thread=cccc3333", g_esc.stdout)
+
+        g_chk = self._run_cli("gate", "check", "esc-0002", "--json")
+        self.assertEqual(g_chk.returncode, 0, msg=g_chk.stderr)
+        chk_data = json.loads(g_chk.stdout)
+        self.assertEqual(chk_data["escalation"]["thread_id"][:8], "cccc3333")
+
+        t_done = self._run_cli("task", "done", "task-0002")
+        self.assertEqual(t_done.returncode, 0, msg=t_done.stderr)
+        self.assertIn("done", t_done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

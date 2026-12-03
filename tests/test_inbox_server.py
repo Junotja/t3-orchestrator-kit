@@ -159,7 +159,62 @@ class TestInboxServer(unittest.TestCase):
         self.assertEqual(st_ov, 200)
         ov = json.loads(raw_ov)
         self.assertEqual(len(ov["escalations"]), 1)
-        self.assertEqual(ov["threads"][0]["webLink"], "https://t3.example.com/threads/env/aaaa1111")
+        self.assertEqual(ov["threads"][0]["localPath"], "/env/aaaa1111")
+        self.assertEqual(ov["threads"][0]["webLink"], "https://t3.example.com/env/aaaa1111")
+        self.assertEqual(ov["threads"][0]["desktopLink"], "t3code://threads/env/aaaa1111")
+        self.assertEqual(ov["t3WebPort"], 3773)
+        self.assertEqual(ov["inboxPort"], self.port)
+
+        # Settings update & project management endpoints
+        st_set, _, raw_set = self._req(
+            "/inbox/api/settings",
+            method="POST",
+            body={"t3WebBaseUrl": "http://127.0.0.1:3773", "t3WebPort": 3773},
+            headers={"Authorization": "Bearer secret-token-123"},
+        )
+        self.assertEqual(st_set, 200)
+        self.assertEqual(json.loads(raw_set)["t3WebBaseUrl"], "http://127.0.0.1:3773")
+
+        extra_proj = self.tmp_path / "extra_proj"
+        extra_proj.mkdir(parents=True, exist_ok=True)
+        st_proj, _, raw_proj = self._req(
+            "/inbox/api/projects",
+            method="POST",
+            body={"path": str(extra_proj), "name": "extra", "initTemplates": True},
+            headers={"Authorization": "Bearer secret-token-123"},
+        )
+        self.assertEqual(st_proj, 200)
+        self.assertTrue((extra_proj / ".orchestrator" / "POLICY.md").is_file())
+        self.assertEqual(len(json.loads(raw_proj)["projects"]), 2)
+
+        # Task queue create -> dispatch -> status -> delete
+        st_task, _, raw_task = self._req(
+            "/inbox/api/tasks",
+            method="POST",
+            body={"project": "demo", "goal": "Implement queue worker", "priority": "P0", "dispatchNow": False},
+            headers={"Authorization": "Bearer secret-token-123"},
+        )
+        self.assertEqual(st_task, 200)
+        task_id = json.loads(raw_task)["task"]["id"]
+        self.assertEqual(task_id, "task-0001")
+
+        st_disp, _, raw_disp = self._req(
+            f"/inbox/api/tasks/{task_id}/dispatch",
+            method="POST",
+            body={"orchestrator": True},
+            headers={"Authorization": "Bearer secret-token-123"},
+        )
+        self.assertEqual(st_disp, 200)
+        self.assertEqual(json.loads(raw_disp)["task"]["status"], "running")
+
+        st_done, _, raw_done = self._req(
+            f"/inbox/api/tasks/{task_id}/status",
+            method="POST",
+            body={"status": "done"},
+            headers={"Authorization": "Bearer secret-token-123"},
+        )
+        self.assertEqual(st_done, 200)
+        self.assertEqual(json.loads(raw_done)["task"]["status"], "done")
 
         # Resolve escalation via cookie auth
         st_res, _, raw_res = self._req(
@@ -192,6 +247,15 @@ class TestInboxServer(unittest.TestCase):
         )
         self.assertEqual(st_start, 200)
         self.assertEqual(json.loads(raw_start)["result"]["threadId"][:8], "dddd4444")
+
+        st_rm, _, raw_rm = self._req(
+            "/inbox/api/projects/remove",
+            method="POST",
+            body={"target": "extra"},
+            headers={"Authorization": "Bearer secret-token-123"},
+        )
+        self.assertEqual(st_rm, 200)
+        self.assertEqual(len(json.loads(raw_rm)["projects"]), 1)
 
 
 if __name__ == "__main__":

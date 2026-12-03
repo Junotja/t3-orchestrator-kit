@@ -3,13 +3,56 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from .config import extract_project_name, has_path_separator
+
 
 REQUIRED_THREAD_LIST_KEYS = ("threadId", "status", "title", "parentThreadId")
+
+
+def parse_t3_thread_link(thread: dict[str, Any]) -> tuple[str, str]:
+    """Extract (environmentId, threadId) from a T3 thread summary or link."""
+    raw_link = str(thread.get("link") or "").strip()
+    fallback_tid = str(thread.get("threadId") or "").strip()
+    if raw_link:
+        parsed = urllib.parse.urlsplit(raw_link)
+        path = parsed.path or ""
+        # Handle t3code://threads/<env>/<tid> where netloc is "threads"
+        if parsed.scheme == "t3code" and parsed.netloc == "threads":
+            path = f"/threads{path}"
+        m_threads = re.match(r"^/threads/([^/?#]+)/([^/?#]+)", path)
+        if m_threads:
+            return m_threads.group(1), m_threads.group(2)
+        m_direct = re.match(r"^/([^/?#]+)/([^/?#]+)$", path)
+        if m_direct and m_direct.group(1) != "threads":
+            return m_direct.group(1), m_direct.group(2)
+    return "", fallback_tid
+
+
+def build_thread_links(thread: dict[str, Any], t3_web_base_url: str = "") -> dict[str, str]:
+    """Build exact local Web route (`/<envId>/<threadId>`), desktop URI, and configured webLink."""
+    env_id, tid = parse_t3_thread_link(thread)
+    local_path = f"/{env_id}/{tid}" if (env_id and tid) else ""
+    desktop_link = f"t3code://threads/{env_id}/{tid}" if (env_id and tid) else ""
+    cloud_link = str(thread.get("link") or "")
+    base = t3_web_base_url.strip().rstrip("/")
+    if base:
+        web_link = f"{base}{local_path}" if local_path else base
+    else:
+        web_link = ""
+    return {
+        "environmentId": env_id,
+        "localPath": local_path,
+        "webLink": web_link,
+        "desktopLink": desktop_link,
+        "cloudLink": cloud_link,
+    }
 
 
 class T3AdapterError(RuntimeError):
@@ -30,7 +73,7 @@ class T3Adapter:
         self.timeout_s = timeout_s
 
     def _resolve_bin(self) -> str | None:
-        if "/" in self.t3_bin:
+        if has_path_separator(self.t3_bin):
             candidate = Path(self.t3_bin).expanduser()
             return str(candidate) if candidate.is_file() else None
         return shutil.which(self.t3_bin)
@@ -41,7 +84,8 @@ class T3Adapter:
         flags: list[str] | None = None,
         positionals: list[str] | None = None,
     ) -> list[str]:
-        cmd = [self.t3_bin, *subcmd]
+        exe = self._resolve_bin() or self.t3_bin
+        cmd = [exe, *subcmd]
         if self.base_dir:
             cmd.extend(["--base-dir", self.base_dir])
         if flags:
@@ -65,6 +109,8 @@ class T3Adapter:
                 input=stdin_text,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_s or self.timeout_s,
                 check=False,
             )
@@ -122,7 +168,7 @@ class T3Adapter:
 
         for proj in projects:
             proj_path = proj["path"]
-            proj_name = proj.get("name") or Path(proj_path).name
+            proj_name = proj.get("name") or extract_project_name(proj_path)
             try:
                 rows = self.list_threads(proj_path)
             except T3AdapterError as exc:

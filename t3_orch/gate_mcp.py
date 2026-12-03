@@ -112,6 +112,7 @@ class GateMCPService:
         recommended = str(args.get("recommended") or "").strip()
         risk_level = str(args.get("risk_level") or "ambiguity").strip()
         thread_id = str(args.get("thread_id") or "").strip()
+        task_id = str(args.get("task_id") or "").strip()
         context = str(args.get("context") or "").strip()
         blocking = bool(args.get("blocking", True))
         beads_id = str(args.get("beads_id") or "").strip()
@@ -124,6 +125,7 @@ class GateMCPService:
             recommended=recommended,
             risk_level=risk_level,
             thread_id=thread_id,
+            task_id=task_id,
             context=context,
             blocking=blocking,
             beads_id=beads_id,
@@ -134,7 +136,7 @@ class GateMCPService:
             or (esc["options"][0]["key"] if esc["options"] else "")
             or "approve"
         )
-        base_url = cfg.t3_web_base_url.rstrip("/")
+        base_url = cfg.effective_t3_web_base_url()
         inbox_url = f"{base_url}/inbox#{esc['id']}" if base_url else f"/inbox#{esc['id']}"
 
         payload = {
@@ -244,6 +246,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Escalation category",
                 },
                 "thread_id": {"type": "string", "description": "Orchestrator or worker T3 thread UUID"},
+                "task_id": {"type": "string", "description": "Associated orchestrator task ID (e.g. task-0001, optional)"},
                 "context": {"type": "string", "description": "Relevant file paths, command output, or error details"},
                 "blocking": {"type": "boolean", "description": "Whether the current thread blocks on this answer"},
                 "beads_id": {"type": "string", "description": "Related Beads issue ID (optional)"},
@@ -386,4 +389,11 @@ class MCPServer:
 
 def main() -> None:
     """Entry point for `t3-gate-mcp`."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     MCPServer().run()

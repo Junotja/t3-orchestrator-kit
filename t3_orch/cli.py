@@ -18,18 +18,24 @@ from .beads_adapter import BeadsAdapter
 from .config import (
     Config,
     add_project,
+    extract_project_name,
     get_config_path,
-    get_templates_dir,
+    init_project_workspace,
+    is_path_within,
     load_config,
     normalize_project_path,
     remove_project,
     resolve_project,
     save_config,
 )
+from .gate_mcp import GateMCPService
 from .store import (
     OrchestratorStore,
     StoreError,
+    VALID_TASK_PRIORITIES,
+    VALID_TASK_STATUSES,
     build_orchestrator_prompt,
+    dispatch_task_to_t3,
     format_escalation_resume_message,
 )
 from .t3_adapter import T3Adapter, T3AdapterError
@@ -137,20 +143,20 @@ def _select_projects_scope(
 ) -> list[dict[str, str]]:
     if project_arg:
         resolved = resolve_project(cfg, project_arg)
-        name = next((p["name"] for p in cfg.projects if p["path"] == resolved), Path(resolved).name)
+        name = next((p["name"] for p in cfg.projects if p["path"] == resolved), extract_project_name(resolved))
         return [{"name": name, "path": resolved}]
     if all_flag:
         if cfg.projects:
             return list(cfg.projects)
         cur = resolve_project(cfg, None)
-        return [{"name": Path(cur).name, "path": cur}]
+        return [{"name": extract_project_name(cur), "path": cur}]
     cur = normalize_project_path(os.getcwd())
     for p in cfg.projects:
-        if cur == p["path"] or cur.startswith(p["path"].rstrip("/") + "/"):
+        if is_path_within(cur, p["path"]):
             return [p]
     if cfg.projects:
         return list(cfg.projects)
-    return [{"name": Path(cur).name, "path": cur}]
+    return [{"name": extract_project_name(cur), "path": cur}]
 
 
 def _collect_threads_for_lookup(
@@ -162,7 +168,7 @@ def _collect_threads_for_lookup(
     cur = normalize_project_path(os.getcwd())
     if not project_arg and all(p["path"] != cur for p in projects):
         if Path(cur).is_dir():
-            projects.append({"name": Path(cur).name, "path": cur})
+            projects.append({"name": extract_project_name(cur), "path": cur})
     return adapter.list_all_threads(projects)
 
 
@@ -522,26 +528,222 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not goal:
         raise ValueError("Goal message cannot be empty")
 
-    prompt = goal if args.plain else build_orchestrator_prompt(goal, project_path, store)
     title = args.title or _truncate(goal, 60)
+    if args.no_task:
+        prompt = goal if args.plain else build_orchestrator_prompt(goal, project_path, store)
+        result = adapter.start_thread(
+            project_path,
+            prompt,
+            title=title,
+            worktree=args.worktree,
+            branch=args.branch,
+            provider=args.provider,
+            model=args.model,
+            options=args.option,
+            wait=args.wait,
+        )
+        task_obj = None
+    else:
+        created_task = store.create_task(
+            project_path,
+            goal,
+            title=title,
+            priority=args.priority,
+            provider=args.provider or "",
+            model=args.model or "",
+            worktree=args.worktree or "",
+            branch=args.branch or "",
+        )
+        dispatched = dispatch_task_to_t3(
+            store,
+            adapter,
+            created_task["id"],
+            orchestrator=not args.plain,
+            options=args.option,
+            wait=args.wait,
+        )
+        task_obj = dispatched["task"]
+        result = dispatched["result"]
 
-    result = adapter.start_thread(
-        project_path,
-        prompt,
-        title=title,
-        worktree=args.worktree,
-        branch=args.branch,
-        provider=args.provider,
-        model=args.model,
-        options=args.option,
-        wait=args.wait,
-    )
     if args.json:
-        _print_json({"ok": True, "project": project_path, "result": result})
+        _print_json({"ok": True, "project": project_path, "task": task_obj, "result": result})
     else:
         tid = str(result.get("threadId") or "")
-        print(f"Started {'plain ' if args.plain else 'orchestrator '}thread {tid[:8] or result}")
+        task_tag = f"[{task_obj['id']}] " if task_obj else ""
+        print(f"Started {task_tag}{'plain ' if args.plain else 'orchestrator '}thread {tid[:8] or result}")
     return 0
+
+
+def _parse_cli_option(raw: str, idx: int) -> dict[str, str]:
+    default_key = chr(ord("A") + idx) if idx < 26 else str(idx + 1)
+    text = raw.strip()
+    if ":" in text:
+        parts = text.split(":", 2)
+        head = parts[0].strip()
+        if head and len(head) <= 8 and " " not in head:
+            return {
+                "key": head,
+                "label": parts[1].strip() or head,
+                "detail": parts[2].strip() if len(parts) == 3 else "",
+            }
+    return {"key": default_key, "label": text, "detail": ""}
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    import json as _json
+
+    cfg, _, store, beads = _make_runtime()
+    svc = GateMCPService(store=store, beads=beads)
+    action = args.gate_action
+
+    if action == "policy":
+        out = svc.tool_orch_get_policy({"project": args.project, "recent_decisions": args.recent})
+        if args.json:
+            print(out)
+        else:
+            parsed = _json.loads(out)
+            print(f"Policy source: {parsed['policy_source']}")
+            print(parsed["policy_markdown"])
+            if parsed["recent_decisions"]:
+                print("Recent decisions:")
+                for d in parsed["recent_decisions"]:
+                    print(f"  - [{d['id']}] {d['topic']} -> {d['choice']}")
+        return 0
+
+    if action == "decision":
+        project_path = resolve_project(cfg, args.project)
+        dec = store.record_decision(
+            project_path=project_path,
+            topic=args.topic,
+            choice=args.choice,
+            rationale=args.rationale or "",
+            thread_id=args.thread or "",
+            impact=args.impact or "",
+            beads_id=args.beads or "",
+            tier="tier1_auto",
+        )
+        if args.json:
+            _print_json({"ok": True, "decision": dec})
+        else:
+            print(f"Recorded {dec['id']} ({dec['topic']} -> {dec['choice']})")
+        return 0
+
+    if action == "escalate":
+        project_path = resolve_project(cfg, args.project)
+        options = [_parse_cli_option(raw, idx) for idx, raw in enumerate(args.option or [])]
+        res = store.create_escalation(
+            project_path=project_path,
+            title=args.title,
+            summary=args.summary,
+            options=options,
+            recommended=args.recommended,
+            risk_level=args.risk,
+            thread_id=args.thread or "",
+            task_id=args.task or "",
+            context=args.context or "",
+            blocking=not args.non_blocking,
+            beads_id=args.beads or "",
+        )
+        esc = res["escalation"]
+        if args.json:
+            _print_json({"ok": True, "created": res["created"], "escalation": esc})
+        else:
+            verb = "Created" if res["created"] else "Updated"
+            print(f"{verb} escalation {esc['id']} (thread={esc['thread_id'][:8] or '-'})")
+        return 0
+
+    if action == "check":
+        esc = store.get_escalation(args.esc_id)
+        if esc is None:
+            raise StoreError(f"Escalation '{args.esc_id}' not found")
+        if args.json:
+            _print_json({"ok": True, "escalation": esc})
+        else:
+            print(f"[{esc['id']}] status={esc['status']} choice={esc['human_choice'] or '-'} note={esc['human_note'] or '-'}")
+        return 0
+
+    return 1
+
+
+def cmd_task(args: argparse.Namespace) -> int:
+    cfg, adapter, store, _ = _make_runtime()
+    action = args.task_action
+
+    if action == "add":
+        project_path = resolve_project(cfg, args.project)
+        task = store.create_task(
+            project_path,
+            args.goal,
+            title=args.title or "",
+            priority=args.priority,
+            provider=args.provider or "",
+            model=args.model or "",
+            worktree=args.worktree or "",
+            branch=args.branch or "",
+        )
+        if args.json:
+            _print_json({"ok": True, "task": task})
+        else:
+            print(f"Added {task['id']} [{task['priority']}] ({extract_project_name(project_path)}): {task['title']}")
+        return 0
+
+    if action == "ls":
+        proj_filter = resolve_project(cfg, args.project) if args.project else None
+        tasks = store.list_tasks(status=args.status, project_path=proj_filter)
+        if args.json:
+            _print_json({"tasks": tasks})
+            return 0
+        if not tasks:
+            print("No tasks in queue.")
+            return 0
+        width = _term_width()
+        for t in tasks:
+            pname = extract_project_name(t["project_path"]) if t.get("project_path") else "-"
+            th_tag = f" ({t['thread_id'][:6]})" if t.get("thread_id") else ""
+            line = f"[{t['id']} {t['priority']}] {t['status']} {pname}{th_tag}: {t['title']}"
+            print(_truncate(line, width))
+        return 0
+
+    if action == "dispatch":
+        res = dispatch_task_to_t3(
+            store,
+            adapter,
+            args.task_id,
+            orchestrator=not args.plain,
+            wait=args.wait,
+        )
+        task = res["task"]
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            print(f"Dispatched {task['id']} -> thread {task['thread_id'][:8] or '-'}")
+        return 0
+
+    if action == "done":
+        task = store.update_task(args.task_id, status="done")
+        if args.json:
+            _print_json({"ok": True, "task": task})
+        else:
+            print(f"Marked {task['id']} as done.")
+        return 0
+
+    if action == "cancel":
+        task = store.update_task(args.task_id, status="cancelled")
+        if args.json:
+            _print_json({"ok": True, "task": task})
+        else:
+            print(f"Cancelled {task['id']}.")
+        return 0
+
+    if action == "rm":
+        task = store.delete_task(args.task_id)
+        if args.json:
+            _print_json({"ok": True, "task": task})
+        else:
+            print(f"Deleted {task['id']}.")
+        return 0
+
+    return 1
 
 
 def cmd_project(args: argparse.Namespace) -> int:
@@ -629,42 +831,18 @@ def cmd_ledger(args: argparse.Namespace) -> int:
 
 def cmd_init_project(args: argparse.Namespace) -> int:
     cfg = load_config()
-    target_path = Path(args.path or os.getcwd()).expanduser().resolve()
-    if not target_path.is_dir():
-        raise FileNotFoundError(f"Project directory does not exist: {target_path}")
-
-    orch_dir = target_path / ".orchestrator"
-    orch_dir.mkdir(parents=True, exist_ok=True)
-    tpl_dir = get_templates_dir()
-
-    copied: list[str] = []
-    skipped: list[str] = []
-    for fname in ("POLICY.md", "WORKFLOW.md", "decisions.md"):
-        src = tpl_dir / fname
-        dst = orch_dir / fname
-        if dst.exists() and not args.force:
-            skipped.append(fname)
-            continue
-        if src.is_file():
-            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-            copied.append(fname)
-
-    entry, changed = add_project(cfg, str(target_path), name=args.name)
-    if changed or not get_config_path().exists():
-        save_config(cfg)
-
+    info = init_project_workspace(
+        cfg,
+        args.path or os.getcwd(),
+        name=args.name,
+        force=args.force,
+        save=True,
+    )
+    entry = info["project"]
     if args.json:
-        _print_json(
-            {
-                "ok": True,
-                "project": entry,
-                "orchestratorDir": str(orch_dir),
-                "copied": copied,
-                "skipped": skipped,
-            }
-        )
+        _print_json({"ok": True, **info})
     else:
-        print(f"Initialized {orch_dir} (copied={copied or 'none'}, skipped={skipped or 'none'})")
+        print(f"Initialized {info['orchestratorDir']} (copied={info['copied'] or 'none'}, skipped={info['skipped'] or 'none'})")
         print(f"Project registered: {entry['name']} -> {entry['path']}")
     return 0
 
@@ -676,7 +854,8 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     host = args.host or cfg.inbox_host
     port = args.port or cfg.inbox_port
     token = args.token if args.token is not None else os.environ.get("T3_ORCH_TOKEN", "")
-    serve_inbox(host=host, port=port, token=token)
+    t3_url = args.t3_url if args.t3_url is not None else cfg.effective_t3_web_base_url()
+    serve_inbox(host=host, port=port, token=token, t3_web_base_url=t3_url)
     return 0
 
 
@@ -813,10 +992,86 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--provider", help="Provider instance id")
     p_run.add_argument("--model", help="Model slug")
     p_run.add_argument("--option", action="append", help="Model option id=value (repeatable)")
+    p_run.add_argument("--priority", choices=list(VALID_TASK_PRIORITIES), default="P1", help="Task priority")
+    p_run.add_argument("--no-task", action="store_true", help="Do not create a backlog task record")
     p_run.add_argument("--plain", action="store_true", help="Send raw goal without Orchestrator bootstrap")
     p_run.add_argument("--wait", action="store_true", help="Wait for thread completion")
     p_run.add_argument("--json", action="store_true", help="Output JSON")
     p_run.set_defaults(func=cmd_run)
+
+    p_task = sub.add_parser("task", help="Manage persistent Orchestrator task queue")
+    task_sub = p_task.add_subparsers(dest="task_action", required=True)
+
+    p_task_add = task_sub.add_parser("add", help="Add a task to the backlog queue")
+    p_task_add.add_argument("goal", help="Task goal")
+    p_task_add.add_argument("--project", "-p", help="Project name or path")
+    p_task_add.add_argument("--title", help="Short title")
+    p_task_add.add_argument("--priority", choices=list(VALID_TASK_PRIORITIES), default="P1")
+    p_task_add.add_argument("--provider", help="Provider instance id")
+    p_task_add.add_argument("--model", help="Model slug")
+    p_task_add.add_argument("--worktree", help="Base ref for git worktree")
+    p_task_add.add_argument("--branch", help="Branch name for new worktree")
+    p_task_add.add_argument("--json", action="store_true")
+    p_task_add.set_defaults(func=cmd_task)
+
+    p_task_ls = task_sub.add_parser("ls", help="List queued/active/completed tasks")
+    p_task_ls.add_argument("--project", "-p", help="Project name or path")
+    p_task_ls.add_argument("--status", choices=["all", *VALID_TASK_STATUSES], default="all")
+    p_task_ls.add_argument("--json", action="store_true")
+    p_task_ls.set_defaults(func=cmd_task)
+
+    p_task_disp = task_sub.add_parser("dispatch", help="Start a T3 thread for a queued task")
+    p_task_disp.add_argument("task_id", help="Task ID (e.g. task-0001)")
+    p_task_disp.add_argument("--plain", action="store_true")
+    p_task_disp.add_argument("--wait", action="store_true")
+    p_task_disp.add_argument("--json", action="store_true")
+    p_task_disp.set_defaults(func=cmd_task)
+
+    for act, help_txt in (("done", "Mark task completed"), ("cancel", "Cancel task"), ("rm", "Delete task")):
+        p_t_act = task_sub.add_parser(act, help=help_txt)
+        p_t_act.add_argument("task_id", help="Task ID (e.g. task-0001)")
+        p_t_act.add_argument("--json", action="store_true")
+        p_t_act.set_defaults(func=cmd_task)
+
+    p_gate = sub.add_parser("gate", help="CLI dual-channel for Orchestrator policy, decisions, and escalations")
+    gate_sub = p_gate.add_subparsers(dest="gate_action", required=True)
+
+    p_gate_pol = gate_sub.add_parser("policy", help="Read project POLICY.md & recent decisions")
+    p_gate_pol.add_argument("--project", "-p", help="Project name or path")
+    p_gate_pol.add_argument("--recent", type=int, default=10)
+    p_gate_pol.add_argument("--json", action="store_true")
+    p_gate_pol.set_defaults(func=cmd_gate)
+
+    p_gate_dec = gate_sub.add_parser("decision", help="Record a Tier-1 autonomous decision")
+    p_gate_dec.add_argument("--project", "-p", help="Project name or path")
+    p_gate_dec.add_argument("--topic", required=True, help="Decision topic")
+    p_gate_dec.add_argument("--choice", required=True, help="Chosen ruling")
+    p_gate_dec.add_argument("--rationale", default="", help="Why this matches specs/policy")
+    p_gate_dec.add_argument("--thread", default="", help="T3 thread UUID (auto-resolved if omitted)")
+    p_gate_dec.add_argument("--impact", default="", help="Affected files/components")
+    p_gate_dec.add_argument("--beads", default="", help="Related Beads issue ID")
+    p_gate_dec.add_argument("--json", action="store_true")
+    p_gate_dec.set_defaults(func=cmd_gate)
+
+    p_gate_esc = gate_sub.add_parser("escalate", help="Escalate a Tier-2 decision to the human")
+    p_gate_esc.add_argument("--project", "-p", help="Project name or path")
+    p_gate_esc.add_argument("--title", required=True, help="Short 1-line title")
+    p_gate_esc.add_argument("--summary", required=True, help="1-3 sentence trade-off summary")
+    p_gate_esc.add_argument("--option", action="append", required=True, help="Option formatted as 'A:Label[:Detail]'")
+    p_gate_esc.add_argument("--recommended", required=True, help="Recommended option key")
+    p_gate_esc.add_argument("--risk", choices=["high", "critical", "ambiguity", "circuit_breaker"], default="ambiguity")
+    p_gate_esc.add_argument("--thread", default="", help="T3 thread UUID (auto-resolved if omitted)")
+    p_gate_esc.add_argument("--task", default="", help="Task ID (e.g. task-0001)")
+    p_gate_esc.add_argument("--context", default="", help="Extra context")
+    p_gate_esc.add_argument("--beads", default="", help="Related Beads issue ID")
+    p_gate_esc.add_argument("--non-blocking", action="store_true")
+    p_gate_esc.add_argument("--json", action="store_true")
+    p_gate_esc.set_defaults(func=cmd_gate)
+
+    p_gate_chk = gate_sub.add_parser("check", help="Check escalation resolution state")
+    p_gate_chk.add_argument("esc_id", help="Escalation ID (e.g. esc-0001)")
+    p_gate_chk.add_argument("--json", action="store_true")
+    p_gate_chk.set_defaults(func=cmd_gate)
 
     p_proj = sub.add_parser("project", help="Manage registered projects")
     proj_sub = p_proj.add_subparsers(dest="project_action", required=True)
@@ -852,6 +1107,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inbox.add_argument("--host", help="Bind address (default 127.0.0.1)")
     p_inbox.add_argument("--port", type=int, help="Listen port (default 3774)")
     p_inbox.add_argument("--token", default=None, help="Optional auth token (or set T3_ORCH_TOKEN)")
+    p_inbox.add_argument("--t3-url", default=None, help="Override T3 Code Web base URL (or set T3_WEB_URL)")
     p_inbox.set_defaults(func=cmd_inbox)
 
     p_doc = sub.add_parser("doctor", help="Run upgrade compatibility and health checks")
@@ -864,6 +1120,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

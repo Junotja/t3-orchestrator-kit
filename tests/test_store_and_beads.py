@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -17,7 +18,7 @@ if str(ROOT) not in sys.path:
 
 from t3_orch.beads_adapter import BeadsAdapter
 from t3_orch.config import Config
-from t3_orch.store import OrchestratorStore, StoreError
+from t3_orch.store import OrchestratorStore, StoreError, _acquire_file_lock, _release_file_lock
 
 
 MOCK_BD_SCRIPT = """#!/usr/bin/env python3
@@ -184,6 +185,89 @@ class TestStoreAndBeads(unittest.TestCase):
 
         list_res = bd.list_issues(str(self.proj_dir))
         self.assertEqual(len(list_res["items"]), 2)
+
+    def test_tasks_auto_thread_binding_and_v1_schema_migration(self) -> None:
+        task = self.store.create_task(
+            str(self.proj_dir),
+            "Refactor auth flow and add tests",
+            priority="P0",
+            provider="codex",
+            model="gpt-5-codex",
+        )
+        self.assertEqual(task["id"], "task-0001")
+        self.assertEqual(task["status"], "queued")
+        self.assertEqual(task["priority"], "P0")
+
+        updated = self.store.update_task("1", status="running", thread_id="thread-abc-123")
+        self.assertEqual(updated["status"], "running")
+        self.assertEqual(updated["thread_id"], "thread-abc-123")
+
+        # Escalate WITHOUT passing thread_id -> store auto-binds latest active thread_id & flips task to waiting_human
+        esc_res = self.store.create_escalation(
+            project_path=str(self.proj_dir),
+            title="Confirm OAuth scope reduction",
+            summary="Remove unused offline_access scope?",
+            options=[{"key": "A", "label": "Remove"}, {"key": "B", "label": "Keep"}],
+            recommended="A",
+        )
+        self.assertEqual(esc_res["escalation"]["thread_id"], "thread-abc-123")
+        waiting_task = self.store.get_task("task-0001")
+        self.assertIsNotNone(waiting_task)
+        self.assertEqual(waiting_task["status"], "waiting_human")
+
+        # Resolve escalation -> flips task back to running
+        self.store.resolve_escalation(esc_res["escalation"]["id"], choice="A", resolved_by="cli")
+        resumed_task = self.store.get_task("task-0001")
+        self.assertEqual(resumed_task["status"], "running")
+
+        deleted = self.store.delete_task("task-0001")
+        self.assertEqual(deleted["id"], "task-0001")
+        self.assertIsNone(self.store.get_task("task-0001"))
+
+        # Verify v0.1 DB without task_id column migrates cleanly
+        v1_db = self.tmp_path / "v1_legacy.db"
+        conn = sqlite3.connect(str(v1_db))
+        conn.execute(
+            """
+            CREATE TABLE escalations (
+                id TEXT PRIMARY KEY,
+                project_path TEXT NOT NULL,
+                thread_id TEXT NOT NULL DEFAULT '',
+                beads_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                options_json TEXT NOT NULL DEFAULT '[]',
+                recommended TEXT NOT NULL DEFAULT '',
+                risk_level TEXT NOT NULL DEFAULT 'ambiguity',
+                blocking INTEGER NOT NULL DEFAULT 1,
+                context TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                human_choice TEXT NOT NULL DEFAULT '',
+                human_note TEXT NOT NULL DEFAULT '',
+                resolved_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resolved_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        migrated_store = OrchestratorStore(db_path=v1_db)
+        m_res = migrated_store.create_escalation(
+            project_path=str(self.proj_dir),
+            title="Legacy DB test",
+            summary="Should migrate cleanly",
+            task_id="task-0009",
+        )
+        self.assertEqual(m_res["escalation"]["task_id"], "task-0009")
+
+        # Verify lock helper directly
+        lock_file = self.tmp_path / "manual.lock"
+        with lock_file.open("a+b") as fh:
+            _acquire_file_lock(fh)
+            _release_file_lock(fh)
 
 
 if __name__ == "__main__":

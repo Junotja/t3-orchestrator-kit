@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "t3-orchestrator-kit"
+version = "0.2.0"
+description = "Zero-fork orchestration kit for official T3 Code: mobile SSH CLI (t3ctl), Tier-1/Tier-2 decision gate MCP/CLI, task queue, and same-origin /inbox approval UI"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+t3ctl = "t3_orch.cli:main"
+t3-gate-mcp = "t3_orch.gate_mcp:main"
+
+[tool.setuptools.packages.find]
+include = ["t3_orch*"]
