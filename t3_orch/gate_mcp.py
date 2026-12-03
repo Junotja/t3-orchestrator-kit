@@ -11,7 +11,13 @@ from typing import Any
 from . import __version__
 from .beads_adapter import BeadsAdapter
 from .config import get_templates_dir, load_config, resolve_effective_models, resolve_project
-from .store import OrchestratorStore, format_worker_model_guidance
+from .store import (
+    OrchestratorStore,
+    VALID_INTERACTION_KINDS,
+    VALID_INTERACTION_STATUSES,
+    format_trust_and_audit_guidance,
+    format_worker_model_guidance,
+)
 
 
 SERVER_INFO = {"name": "t3-orchestrator-gate", "version": __version__}
@@ -24,7 +30,7 @@ def _log_err(msg: str) -> None:
 
 
 class GateMCPService:
-    """Business logic behind the 6 orchestrator gate MCP tools."""
+    """Business logic behind the 8 orchestrator gate & audit MCP tools."""
 
     def __init__(
         self,
@@ -67,12 +73,15 @@ class GateMCPService:
         cfg = load_config()
         model_tiering = resolve_effective_models(cfg, project_path)
         worker_guidance = format_worker_model_guidance(model_tiering)
+        trust_audit_guidance = format_trust_and_audit_guidance(cfg.trust_mode)
 
         payload = {
             "project_path": project_path,
             "policy_source": policy_source,
             "policy_markdown": policy_text,
             "workflow_markdown": workflow_text,
+            "trust_mode": cfg.trust_mode,
+            "trust_audit_guidance": trust_audit_guidance,
             "model_tiering": model_tiering,
             "worker_model_guidance": worker_guidance,
             "recent_decisions": decisions,
@@ -184,13 +193,59 @@ class GateMCPService:
         result["project_path"] = project_path
         return json.dumps(result, indent=2, ensure_ascii=False)
 
+    def tool_orch_log_interaction(self, args: dict[str, Any]) -> str:
+        project_path = self._resolve_proj(args.get("project"))
+        item = self.store.log_interaction(
+            project_path=project_path,
+            kind=str(args.get("kind") or ""),
+            summary=str(args.get("summary") or ""),
+            task_id=str(args.get("task_id") or ""),
+            parent_thread_id=str(args.get("parent_thread_id") or ""),
+            child_thread_id=str(args.get("child_thread_id") or ""),
+            worker_name=str(args.get("worker_name") or ""),
+            worker_role=str(args.get("worker_role") or ""),
+            worker_model=str(args.get("worker_model") or ""),
+            status=str(args.get("status") or "info"),
+            clause_ids=args.get("clause_ids"),
+            detail=str(args.get("detail") or ""),
+            files=args.get("files"),
+            verification=str(args.get("verification") or ""),
+        )
+        return json.dumps(
+            {
+                "ok": True,
+                "interaction": item,
+                "message": f"Recorded interaction {item['id']} ({item['kind']}): {item['summary'][:80]}",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    def tool_orch_list_interactions(self, args: dict[str, Any]) -> str:
+        raw_project = args.get("project")
+        project_path = self._resolve_proj(raw_project) if raw_project else None
+        limit = max(1, min(200, int(args.get("limit", 50))))
+        items = self.store.list_interactions(
+            project_path=project_path,
+            task_id=str(args.get("task_id") or "") or None,
+            parent_thread_id=str(args.get("parent_thread_id") or "") or None,
+            kind=str(args.get("kind") or "") or None,
+            limit=limit,
+            ascending=True,
+        )
+        return json.dumps(
+            {"ok": True, "count": len(items), "interactions": items},
+            indent=2,
+            ensure_ascii=False,
+        )
+
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "orch_get_policy",
         "description": (
             "Read the project's Tier 0/1/2 orchestration policy (POLICY.md), optional WORKFLOW.md, "
-            "and recent human/orchestrator decisions before deciding or escalating."
+            "trust mode audit guidance, and recent human/orchestrator decisions before deciding or escalating."
         ),
         "inputSchema": {
             "type": "object",
@@ -296,6 +351,67 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "orch_log_interaction",
+        "description": (
+            "Record a concise human-readable Orchestrator <-> Worker interaction milestone "
+            "(plan, delegate, rework, review, accept, assumption) for `/inbox` Interaction Audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Project path or registered name (optional)"},
+                "task_id": {"type": "string", "description": "Task ID e.g. task-0001 (optional, auto-bound if omitted)"},
+                "parent_thread_id": {"type": "string", "description": "Orchestrator thread UUID (optional)"},
+                "child_thread_id": {"type": "string", "description": "Worker child thread UUID (optional)"},
+                "worker_name": {"type": "string", "description": "Short worker identifier e.g. worker-api, reviewer"},
+                "worker_role": {"type": "string", "description": "Worker role e.g. implementation, review, test"},
+                "worker_model": {"type": "string", "description": "Provider/model actually used for the worker"},
+                "kind": {
+                    "type": "string",
+                    "enum": list(VALID_INTERACTION_KINDS),
+                    "description": "Milestone category",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": list(VALID_INTERACTION_STATUSES),
+                    "description": "Outcome state (default info)",
+                },
+                "clause_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Linked goal contract clause IDs e.g. ['R1', 'X1']",
+                },
+                "summary": {"type": "string", "description": "1-2 sentence human-readable summary of what happened"},
+                "detail": {"type": "string", "description": "Optional extra reasoning, rework feedback, or review findings"},
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Modified or inspected file paths (optional)",
+                },
+                "verification": {"type": "string", "description": "Real command executed and observed outcome (optional)"},
+            },
+            "required": ["kind", "summary"],
+        },
+    },
+    {
+        "name": "orch_list_interactions",
+        "description": "List recorded Orchestrator <-> Worker interaction audit milestones chronologically.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Project path or registered name (optional)"},
+                "task_id": {"type": "string", "description": "Task ID filter e.g. task-0001 (optional)"},
+                "parent_thread_id": {"type": "string", "description": "Orchestrator thread UUID filter (optional)"},
+                "kind": {
+                    "type": "string",
+                    "enum": ["all", *VALID_INTERACTION_KINDS],
+                    "description": "Filter by interaction kind (optional)",
+                },
+                "limit": {"type": "integer", "description": "Max entries to return (default 50)"},
+            },
+        },
+    },
 ]
 
 
@@ -312,6 +428,8 @@ class MCPServer:
             "orch_check_escalation": self.service.tool_orch_check_escalation,
             "orch_list_escalations": self.service.tool_orch_list_escalations,
             "orch_ledger_ready": self.service.tool_orch_ledger_ready,
+            "orch_log_interaction": self.service.tool_orch_log_interaction,
+            "orch_list_interactions": self.service.tool_orch_list_interactions,
         }
 
     def _send(self, payload: dict[str, Any]) -> None:

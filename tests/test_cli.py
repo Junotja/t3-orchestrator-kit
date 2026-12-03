@@ -347,6 +347,114 @@ class TestCLI(unittest.TestCase):
         m_show_proj = self._run_cli("model", "show", "--project", "demo", "--json")
         self.assertEqual(json.loads(m_show_proj.stdout)["effective"]["orchestrator_model"]["model"], "claude-opus-5-5")
 
+        # Trust mode & Goal Contracts & Interaction Audit CLI
+        tr_show = self._run_cli("trust", "show")
+        self.assertEqual(tr_show.returncode, 0, msg=tr_show.stderr)
+        self.assertIn("strict", tr_show.stdout)
+
+        tr_set_bal = self._run_cli("trust", "set", "balanced")
+        self.assertEqual(tr_set_bal.returncode, 0, msg=tr_set_bal.stderr)
+        tr_show_json = self._run_cli("trust", "show", "--json")
+        self.assertEqual(json.loads(tr_show_json.stdout)["trust_mode"], "balanced")
+
+        tr_set_strict = self._run_cli("trust", "set", "strict")
+        self.assertEqual(tr_set_strict.returncode, 0, msg=tr_set_strict.stderr)
+
+        c_add = self._run_cli(
+            "task",
+            "add",
+            "Audit-tracked billing fix",
+            "--project",
+            "demo",
+            "--trust",
+            "strict",
+            "--req",
+            "Preserve webhook signature",
+            "--redline",
+            "Never delete billing tests",
+            "--case",
+            "Invalid HMAC returns 401",
+            "--json",
+        )
+        self.assertEqual(c_add.returncode, 0, msg=c_add.stderr)
+        c_task = json.loads(c_add.stdout)["task"]
+        self.assertEqual(c_task["requirements"][0]["id"], "R1")
+        self.assertEqual(c_task["redlines"][0]["id"], "X1")
+        self.assertEqual(c_task["acceptance_cases"][0]["id"], "C1")
+
+        c_disp = self._run_cli("task", "dispatch", c_task["id"])
+        self.assertEqual(c_disp.returncode, 0, msg=c_disp.stderr)
+
+        g_log_del = self._run_cli(
+            "gate",
+            "log",
+            "--project",
+            "demo",
+            "--task",
+            c_task["id"],
+            "--kind",
+            "delegate",
+            "--worker",
+            "worker-billing",
+            "--model",
+            "antigravity/claude-sonnet-5-5",
+            "--clause",
+            "R1",
+            "--clause",
+            "C1",
+            "--summary",
+            "Delegated HMAC validation to worker-billing",
+            "--file",
+            "billing/webhook.py",
+        )
+        self.assertEqual(g_log_del.returncode, 0, msg=g_log_del.stderr)
+        self.assertIn("DELEGATE", g_log_del.stdout)
+
+        g_log_rev = self._run_cli(
+            "gate",
+            "log",
+            "--project",
+            "demo",
+            "--task",
+            c_task["id"],
+            "--kind",
+            "review",
+            "--status",
+            "pass",
+            "--worker",
+            "reviewer",
+            "--role",
+            "review",
+            "--clause",
+            "R1",
+            "--clause",
+            "X1",
+            "--clause",
+            "C1",
+            "--summary",
+            "Independent reviewer verified diff & tests",
+            "--verification",
+            "unittest passed",
+        )
+        self.assertEqual(g_log_rev.returncode, 0, msg=g_log_rev.stderr)
+
+        audit_txt = self._run_cli("audit", c_task["id"])
+        self.assertEqual(audit_txt.returncode, 0, msg=audit_txt.stderr)
+        self.assertIn("Goal Clauses", audit_txt.stdout)
+        self.assertIn("[R1]", audit_txt.stdout)
+        self.assertIn("worker-billing", audit_txt.stdout)
+
+        audit_json = self._run_cli("audit", c_task["id"], "--json")
+        self.assertEqual(audit_json.returncode, 0, msg=audit_json.stderr)
+        a_data = json.loads(audit_json.stdout)
+        self.assertEqual(a_data["effectiveTrustMode"], "strict")
+        self.assertEqual({c["id"]: c["status"] for c in a_data["clauses"]}, {
+            "R1": "verified",
+            "X1": "verified",
+            "C1": "verified",
+        })
+        self.assertGreaterEqual(len(a_data["interactions"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

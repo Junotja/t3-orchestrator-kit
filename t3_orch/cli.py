@@ -17,6 +17,7 @@ from . import __version__
 from .beads_adapter import BeadsAdapter
 from .config import (
     Config,
+    VALID_TRUST_MODES,
     VALID_WORKER_MODES,
     add_project,
     default_orchestrator_model,
@@ -27,8 +28,10 @@ from .config import (
     is_path_within,
     load_config,
     load_project_model_overrides,
+    normalize_contract_items,
     normalize_orchestrator_model,
     normalize_project_path,
+    normalize_trust_mode,
     normalize_worker_model,
     parse_option_strings,
     remove_project,
@@ -42,8 +45,11 @@ from .gate_mcp import GateMCPService
 from .store import (
     OrchestratorStore,
     StoreError,
+    VALID_INTERACTION_KINDS,
+    VALID_INTERACTION_STATUSES,
     VALID_TASK_PRIORITIES,
     VALID_TASK_STATUSES,
+    build_clause_tracker,
     build_orchestrator_prompt,
     dispatch_task_to_t3,
     format_escalation_resume_message,
@@ -540,6 +546,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     title = args.title or _truncate(goal, 60)
     task_opts = parse_option_strings(args.option)
+    trust_override = normalize_trust_mode(args.trust or "", allow_empty=True)
+    reqs_input = args.req or []
+    redlines_input = args.redline or []
+    cases_input = args.case or []
+
     if args.no_task:
         if args.plain:
             validate_model_spec(args.provider or "", args.model or "", task_opts, label="plain_run")
@@ -565,6 +576,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 store,
                 cfg=cfg,
                 effective_models=eff,
+                trust_mode=trust_override,
+                requirements=normalize_contract_items(reqs_input, "R"),
+                redlines=normalize_contract_items(redlines_input, "X"),
+                acceptance_cases=normalize_contract_items(cases_input, "C"),
             )
         result = adapter.start_thread(
             project_path,
@@ -587,6 +602,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             provider=args.provider or "",
             model=args.model or "",
             options=task_opts,
+            trust_mode=trust_override,
+            requirements=reqs_input,
+            redlines=redlines_input,
+            acceptance_cases=cases_input,
             worktree=args.worktree or "",
             branch=args.branch or "",
         )
@@ -699,6 +718,32 @@ def cmd_gate(args: argparse.Namespace) -> int:
             print(f"[{esc['id']}] status={esc['status']} choice={esc['human_choice'] or '-'} note={esc['human_note'] or '-'}")
         return 0
 
+    if action == "log":
+        project_path = resolve_project(cfg, args.project)
+        item = store.log_interaction(
+            project_path=project_path,
+            kind=args.kind,
+            summary=args.summary,
+            task_id=args.task or "",
+            parent_thread_id=args.parent_thread or "",
+            child_thread_id=args.child_thread or "",
+            worker_name=args.worker or "",
+            worker_role=args.role or "",
+            worker_model=args.model or "",
+            status=args.status,
+            clause_ids=args.clause or [],
+            detail=args.detail or "",
+            files=args.file or [],
+            verification=args.verification or "",
+        )
+        if args.json:
+            _print_json({"ok": True, "interaction": item})
+        else:
+            clauses = ",".join(item.get("clause_ids") or []) or "-"
+            worker = item.get("worker_name") or "-"
+            print(f"[{item['id']}] {item['kind'].upper()} ({item['status']}) worker={worker} clauses={clauses}: {item['summary']}")
+        return 0
+
     return 1
 
 
@@ -716,6 +761,10 @@ def cmd_task(args: argparse.Namespace) -> int:
             provider=args.provider or "",
             model=args.model or "",
             options=parse_option_strings(args.option),
+            trust_mode=args.trust or "",
+            requirements=args.req or [],
+            redlines=args.redline or [],
+            acceptance_cases=args.case or [],
             worktree=args.worktree or "",
             branch=args.branch or "",
         )
@@ -890,6 +939,183 @@ def cmd_model(args: argparse.Namespace) -> int:
         return 0
 
     return 1
+
+
+def cmd_trust(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    action = args.trust_action
+
+    if action == "show":
+        if args.json:
+            _print_json({"trust_mode": cfg.trust_mode})
+        else:
+            print(f"Trust mode: {cfg.trust_mode}")
+        return 0
+
+    if action == "set":
+        cfg.trust_mode = normalize_trust_mode(args.mode)
+        out_path = save_config(cfg)
+        if args.json:
+            _print_json({"ok": True, "trust_mode": cfg.trust_mode, "config_path": str(out_path)})
+        else:
+            print(f"Set trust mode: {cfg.trust_mode} ({out_path})")
+        return 0
+
+    return 1
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    cfg, adapter, store, _ = _make_runtime()
+    target = args.target.strip()
+    task: dict[str, Any] | None = None
+    root_tid = ""
+
+    if re.fullmatch(r"task-\d+", target, re.IGNORECASE):
+        task = store.get_task(target)
+        if task is None:
+            raise StoreError(f"Task '{target}' not found")
+        root_tid = str(task.get("thread_id") or "").strip()
+    else:
+        if re.fullmatch(r"\d+", target):
+            candidate_task = store.get_task(target)
+            if candidate_task is not None:
+                task = candidate_task
+                root_tid = str(task.get("thread_id") or "").strip()
+
+        if task is None:
+            threads, _ = _collect_threads_for_lookup(cfg, adapter)
+            matched = adapter.resolve_thread_ref(target, threads)
+            root_tid = str(matched.get("threadId") or "").strip()
+            for candidate in store.list_tasks(limit=200):
+                if str(candidate.get("thread_id") or "").strip() == root_tid:
+                    task = candidate
+                    break
+
+    task_id = str(task.get("id") or "") if task else ""
+    interactions = store.list_interactions(
+        task_id=task_id or None,
+        parent_thread_id=root_tid or None,
+        limit=200,
+        ascending=True,
+        match_either=bool(task_id and root_tid),
+    )
+    clauses = build_clause_tracker(task, interactions)
+
+    all_escs = store.list_escalations(status="all", limit=200)
+    escalations = [
+        e
+        for e in all_escs
+        if (task_id and e.get("task_id") == task_id) or (root_tid and e.get("thread_id") == root_tid)
+    ]
+
+    effective_trust = normalize_trust_mode(
+        (task.get("trust_mode") if task else "") or cfg.trust_mode
+    )
+
+    thread_conversations: list[dict[str, Any]] = []
+    if root_tid:
+        child_ids: list[str] = []
+        seen_cids: set[str] = {root_tid}
+        try:
+            all_threads, _ = _collect_threads_for_lookup(cfg, adapter)
+            for th in all_threads:
+                cid = str(th.get("threadId") or "").strip()
+                if str(th.get("parentThreadId") or "").strip() == root_tid and cid and cid not in seen_cids:
+                    seen_cids.add(cid)
+                    child_ids.append(cid)
+        except T3AdapterError:
+            pass
+        for ev in interactions:
+            cid = str(ev.get("child_thread_id") or "").strip()
+            if cid and cid not in seen_cids:
+                seen_cids.add(cid)
+                child_ids.append(cid)
+
+        for role, tid in [("orchestrator", root_tid), *[("worker", c) for c in child_ids[:6]]]:
+            try:
+                detail = adapter.show_thread(tid, messages=args.messages)
+                thread_conversations.append(
+                    {
+                        "role": role,
+                        "thread": detail["thread"],
+                        "messages": detail["messages"],
+                    }
+                )
+            except T3AdapterError as exc:
+                thread_conversations.append({"role": role, "threadId": tid, "error": str(exc)})
+
+    payload = {
+        "ok": True,
+        "task": task,
+        "rootThreadId": root_tid,
+        "effectiveTrustMode": effective_trust,
+        "clauses": clauses,
+        "interactions": interactions,
+        "escalations": escalations,
+        "threadConversations": thread_conversations,
+    }
+    if args.json:
+        _print_json(payload)
+        return 0
+
+    width = _term_width()
+    head = task["id"] if task else (root_tid[:8] or target)
+    title = task["title"] if task else (
+        thread_conversations[0]["thread"].get("title")
+        if thread_conversations and "thread" in thread_conversations[0]
+        else "(untitled)"
+    )
+    print(_truncate(f"== Audit: {head} | trust={effective_trust} | {title} ==", width))
+
+    if clauses:
+        print("\n-- Goal Clauses --")
+        for cl in clauses:
+            workers = ",".join(cl["workers"]) if cl["workers"] else "-"
+            print(_truncate(f"  [{cl['id']}] ({cl['status']}) [{workers}] {cl['text']}", width))
+            if cl.get("lastVerification"):
+                print(_truncate(f"      verify: {cl['lastVerification']}", width))
+
+    print(f"\n-- Interaction Timeline ({len(interactions)}) --")
+    if not interactions:
+        print("  (no interaction milestones logged yet)")
+    else:
+        for ev in interactions:
+            c_tag = ",".join(ev.get("clause_ids") or []) or "-"
+            w_tag = ev.get("worker_name") or "-"
+            m_tag = f" ({ev['worker_model']})" if ev.get("worker_model") else ""
+            print(
+                _truncate(
+                    f"  [{ev['id']}] {ev['kind'].upper()} ({ev['status']}) {w_tag}{m_tag} [{c_tag}]: {ev['summary']}",
+                    width,
+                )
+            )
+            if ev.get("verification"):
+                print(_truncate(f"      verify: {ev['verification']}", width))
+
+    if escalations:
+        print(f"\n-- Escalations ({len(escalations)}) --")
+        for esc in escalations:
+            ans = f" -> {esc['human_choice']}" if esc.get("human_choice") else ""
+            print(_truncate(f"  [{esc['id']}] ({esc['status']}) {esc['title']}{ans}", width))
+
+    if thread_conversations:
+        print(f"\n-- Thread Conversations ({len(thread_conversations)}) --")
+        for tc in thread_conversations:
+            if "error" in tc:
+                print(f"  [{tc['role']}] {tc.get('threadId', '')[:8]} error: {tc['error']}")
+                continue
+            th = tc["thread"]
+            print(
+                _truncate(
+                    f"  [{tc['role']}] {str(th.get('threadId') or '')[:8]} ({th.get('status')}) {th.get('title')}",
+                    width,
+                )
+            )
+            for m in tc.get("messages") or []:
+                txt = _compact_fenced_blocks(" ".join(str(m.get("text") or "").split()), max_lines=3)
+                print(_truncate(f"    {str(m.get('role') or '').upper()}: {txt}", width))
+
+    return 0
 
 
 def cmd_project(args: argparse.Namespace) -> int:
@@ -1139,6 +1365,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--model", help="Model slug")
     p_run.add_argument("--option", action="append", help="Model option id=value (repeatable)")
     p_run.add_argument("--priority", choices=list(VALID_TASK_PRIORITIES), default="P1", help="Task priority")
+    p_run.add_argument("--trust", choices=list(VALID_TRUST_MODES), help="Override trust mode (strict/balanced/autonomous)")
+    p_run.add_argument("--req", action="append", help="Numbered requirement clause (repeatable -> R1, R2...)")
+    p_run.add_argument("--redline", action="append", help="Immutable redline clause (repeatable -> X1, X2...)")
+    p_run.add_argument("--case", action="append", help="Key acceptance test case (repeatable -> C1, C2...)")
     p_run.add_argument("--no-task", action="store_true", help="Do not create a backlog task record")
     p_run.add_argument("--plain", action="store_true", help="Send raw goal without Orchestrator bootstrap")
     p_run.add_argument("--wait", action="store_true", help="Wait for thread completion")
@@ -1156,6 +1386,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_task_add.add_argument("--provider", help="Provider instance id")
     p_task_add.add_argument("--model", help="Model slug")
     p_task_add.add_argument("--option", action="append", help="Model option id=value (repeatable)")
+    p_task_add.add_argument("--trust", choices=list(VALID_TRUST_MODES), help="Override trust mode (strict/balanced/autonomous)")
+    p_task_add.add_argument("--req", action="append", help="Numbered requirement clause (repeatable)")
+    p_task_add.add_argument("--redline", action="append", help="Immutable redline clause (repeatable)")
+    p_task_add.add_argument("--case", action="append", help="Key acceptance case (repeatable)")
     p_task_add.add_argument("--worktree", help="Base ref for git worktree")
     p_task_add.add_argument("--branch", help="Branch name for new worktree")
     p_task_add.add_argument("--json", action="store_true")
@@ -1219,6 +1453,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate_chk.add_argument("esc_id", help="Escalation ID (e.g. esc-0001)")
     p_gate_chk.add_argument("--json", action="store_true")
     p_gate_chk.set_defaults(func=cmd_gate)
+
+    p_gate_log = gate_sub.add_parser("log", help="Record an Orchestrator <-> Worker interaction milestone")
+    p_gate_log.add_argument("--project", "-p", help="Project name or path")
+    p_gate_log.add_argument("--task", default="", help="Task ID (e.g. task-0001)")
+    p_gate_log.add_argument("--parent-thread", default="", help="Orchestrator thread UUID")
+    p_gate_log.add_argument("--child-thread", default="", help="Worker thread UUID")
+    p_gate_log.add_argument("--worker", default="", help="Worker name (e.g. worker-api, reviewer)")
+    p_gate_log.add_argument("--role", default="", help="Worker role (e.g. implementation, review)")
+    p_gate_log.add_argument("--model", default="", help="Provider/model used for the worker")
+    p_gate_log.add_argument("--kind", required=True, choices=list(VALID_INTERACTION_KINDS))
+    p_gate_log.add_argument("--status", default="info", choices=list(VALID_INTERACTION_STATUSES))
+    p_gate_log.add_argument("--clause", action="append", help="Goal clause ID e.g. R1 (repeatable)")
+    p_gate_log.add_argument("--summary", required=True, help="Short human-readable interaction summary")
+    p_gate_log.add_argument("--detail", default="", help="Detailed findings or feedback")
+    p_gate_log.add_argument("--file", action="append", help="Affected or inspected file path (repeatable)")
+    p_gate_log.add_argument("--verification", default="", help="Executed verification command & outcome")
+    p_gate_log.add_argument("--json", action="store_true")
+    p_gate_log.set_defaults(func=cmd_gate)
+
+    p_trust = sub.add_parser("trust", help="Inspect or set default Trust Mode (strict / balanced / autonomous)")
+    trust_sub = p_trust.add_subparsers(dest="trust_action", required=True)
+    p_tr_show = trust_sub.add_parser("show", help="Show active default Trust Mode")
+    p_tr_show.add_argument("--json", action="store_true")
+    p_tr_show.set_defaults(func=cmd_trust)
+
+    p_tr_set = trust_sub.add_parser("set", help="Set global default Trust Mode")
+    p_tr_set.add_argument("mode", choices=list(VALID_TRUST_MODES), help="Trust mode")
+    p_tr_set.add_argument("--json", action="store_true")
+    p_tr_set.set_defaults(func=cmd_trust)
+
+    p_audit = sub.add_parser("audit", help="Inspect human-readable interaction audit, clauses, and threads for a task or thread")
+    p_audit.add_argument("target", help="Task ID (task-0001) or thread UUID/prefix")
+    p_audit.add_argument("-n", "--messages", type=int, default=6, help="Latest messages per thread")
+    p_audit.add_argument("--json", action="store_true")
+    p_audit.set_defaults(func=cmd_audit)
 
     p_proj = sub.add_parser("project", help="Manage registered projects")
     proj_sub = p_proj.add_subparsers(dest="project_action", required=True)

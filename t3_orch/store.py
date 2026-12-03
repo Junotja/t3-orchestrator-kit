@@ -25,10 +25,14 @@ except ImportError:
 
 from .config import (
     Config,
+    DEFAULT_TRUST_MODE,
+    VALID_TRUST_MODES,
     get_db_path,
     get_templates_dir,
     load_config,
+    normalize_contract_items,
     normalize_project_path,
+    normalize_trust_mode,
     parse_option_strings,
     resolve_effective_models,
     validate_model_spec,
@@ -37,6 +41,8 @@ from .config import (
 
 VALID_TASK_PRIORITIES = ("P0", "P1", "P2")
 VALID_TASK_STATUSES = ("queued", "running", "waiting_human", "done", "failed", "cancelled")
+VALID_INTERACTION_KINDS = ("plan", "delegate", "rework", "review", "accept", "assumption")
+VALID_INTERACTION_STATUSES = ("info", "in_progress", "pass", "warn", "fail", "blocked")
 
 
 SCHEMA_SQL = """
@@ -56,6 +62,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     provider TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     options_json TEXT NOT NULL DEFAULT '[]',
+    trust_mode TEXT NOT NULL DEFAULT '',
+    requirements_json TEXT NOT NULL DEFAULT '[]',
+    redlines_json TEXT NOT NULL DEFAULT '[]',
+    acceptance_json TEXT NOT NULL DEFAULT '[]',
     worktree TEXT NOT NULL DEFAULT '',
     branch TEXT NOT NULL DEFAULT '',
     beads_id TEXT NOT NULL DEFAULT '',
@@ -106,6 +116,29 @@ CREATE TABLE IF NOT EXISTS decisions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_decisions_project ON decisions(project_path, created_at);
+
+CREATE TABLE IF NOT EXISTS interactions (
+    id TEXT PRIMARY KEY,
+    project_path TEXT NOT NULL,
+    task_id TEXT NOT NULL DEFAULT '',
+    parent_thread_id TEXT NOT NULL DEFAULT '',
+    child_thread_id TEXT NOT NULL DEFAULT '',
+    worker_name TEXT NOT NULL DEFAULT '',
+    worker_role TEXT NOT NULL DEFAULT '',
+    worker_model TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'delegate',
+    status TEXT NOT NULL DEFAULT 'info',
+    clause_ids_json TEXT NOT NULL DEFAULT '[]',
+    summary TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    files_json TEXT NOT NULL DEFAULT '[]',
+    verification TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_interactions_task ON interactions(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_interactions_parent ON interactions(parent_thread_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_interactions_project ON interactions(project_path, created_at);
 """
 
 
@@ -217,10 +250,15 @@ class OrchestratorStore:
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
             }
-            if "options_json" not in task_cols:
-                conn.execute(
-                    "ALTER TABLE tasks ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'"
-                )
+            for col_name, col_def in (
+                ("options_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("trust_mode", "TEXT NOT NULL DEFAULT ''"),
+                ("requirements_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("redlines_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("acceptance_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if col_name not in task_cols:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
 
     @staticmethod
     def _next_id(conn: sqlite3.Connection, counter_name: str, prefix: str) -> str:
@@ -239,13 +277,57 @@ class OrchestratorStore:
         return f"{prefix}-{num:04d}"
 
     @staticmethod
-    def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
-        keys = row.keys()
-        raw_opts = row["options_json"] if "options_json" in keys else "[]"
+    def _decode_json_list(raw: Any) -> list[Any]:
         try:
-            options = json.loads(raw_opts or "[]")
-        except json.JSONDecodeError:
-            options = []
+            parsed = json.loads(raw or "[]")
+        except (TypeError, json.JSONDecodeError):
+            return []
+        return parsed if isinstance(parsed, list) else []
+
+    @staticmethod
+    def _parse_clause_ids(raw: Any) -> list[str]:
+        if raw is None or raw == "":
+            return []
+        if isinstance(raw, str):
+            tokens = [tok for tok in re.split(r"[\s,;]+", raw.strip()) if tok]
+        elif isinstance(raw, (list, tuple)):
+            tokens = [str(tok).strip() for tok in raw if str(tok).strip()]
+        else:
+            raise StoreError(f"Unsupported clause_ids format: {type(raw).__name__}")
+        seen: set[str] = set()
+        out: list[str] = []
+        for tok in tokens:
+            cleaned = tok.strip("[]()").upper()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                out.append(cleaned)
+        return out
+
+    @staticmethod
+    def _parse_file_list(raw: Any) -> list[str]:
+        if raw is None or raw == "":
+            return []
+        if isinstance(raw, str):
+            items = [part.strip() for part in re.split(r"[\r\n,;]+", raw.strip()) if part.strip()]
+        elif isinstance(raw, (list, tuple)):
+            items = [str(part).strip() for part in raw if str(part).strip()]
+        else:
+            raise StoreError(f"Unsupported files format: {type(raw).__name__}")
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in items:
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        return out
+
+    @classmethod
+    def _row_to_task(cls, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        options = cls._decode_json_list(row["options_json"] if "options_json" in keys else "[]")
+        reqs = cls._decode_json_list(row["requirements_json"] if "requirements_json" in keys else "[]")
+        redlines = cls._decode_json_list(row["redlines_json"] if "redlines_json" in keys else "[]")
+        acc = cls._decode_json_list(row["acceptance_json"] if "acceptance_json" in keys else "[]")
         return {
             "id": row["id"],
             "project_path": row["project_path"],
@@ -256,12 +338,40 @@ class OrchestratorStore:
             "thread_id": row["thread_id"],
             "provider": row["provider"],
             "model": row["model"],
-            "options": options if isinstance(options, list) else [],
+            "options": options,
+            "trust_mode": row["trust_mode"] if "trust_mode" in keys else "",
+            "requirements": reqs,
+            "redlines": redlines,
+            "acceptance_cases": acc,
             "worktree": row["worktree"],
             "branch": row["branch"],
             "beads_id": row["beads_id"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+        }
+
+    @classmethod
+    def _row_to_interaction(cls, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        clause_ids = cls._decode_json_list(row["clause_ids_json"] if "clause_ids_json" in keys else "[]")
+        files = cls._decode_json_list(row["files_json"] if "files_json" in keys else "[]")
+        return {
+            "id": row["id"],
+            "project_path": row["project_path"],
+            "task_id": row["task_id"],
+            "parent_thread_id": row["parent_thread_id"],
+            "child_thread_id": row["child_thread_id"],
+            "worker_name": row["worker_name"],
+            "worker_role": row["worker_role"],
+            "worker_model": row["worker_model"],
+            "kind": row["kind"],
+            "status": row["status"],
+            "clause_ids": clause_ids,
+            "summary": row["summary"],
+            "detail": row["detail"],
+            "files": files,
+            "verification": row["verification"],
+            "created_at": row["created_at"],
         }
 
     @staticmethod
@@ -335,6 +445,10 @@ class OrchestratorStore:
         provider: str = "",
         model: str = "",
         options: list[str] | None = None,
+        trust_mode: str = "",
+        requirements: Any = None,
+        redlines: Any = None,
+        acceptance_cases: Any = None,
         worktree: str = "",
         branch: str = "",
         beads_id: str = "",
@@ -354,6 +468,13 @@ class OrchestratorStore:
         norm_opts = parse_option_strings(options)
         if clean_prov and not clean_mod:
             raise StoreError(f"task: provider '{clean_prov}' requires a model")
+        try:
+            norm_trust = normalize_trust_mode(trust_mode, allow_empty=True)
+            norm_reqs = normalize_contract_items(requirements, "R")
+            norm_redlines = normalize_contract_items(redlines, "X")
+            norm_cases = normalize_contract_items(acceptance_cases, "C")
+        except ValueError as exc:
+            raise StoreError(str(exc)) from exc
         now = utc_now_iso()
 
         with self._locked_conn() as conn:
@@ -362,8 +483,10 @@ class OrchestratorStore:
                 """
                 INSERT INTO tasks(
                     id, project_path, title, goal, priority, status, thread_id,
-                    provider, model, options_json, worktree, branch, beads_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    provider, model, options_json, trust_mode, requirements_json,
+                    redlines_json, acceptance_json, worktree, branch, beads_id,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -376,6 +499,10 @@ class OrchestratorStore:
                     clean_prov,
                     clean_mod,
                     json.dumps(norm_opts, ensure_ascii=False),
+                    norm_trust,
+                    json.dumps(norm_reqs, ensure_ascii=False),
+                    json.dumps(norm_redlines, ensure_ascii=False),
+                    json.dumps(norm_cases, ensure_ascii=False),
                     worktree.strip(),
                     branch.strip(),
                     beads_id.strip(),
@@ -916,18 +1043,167 @@ class OrchestratorStore:
         with md_path.open("a", encoding="utf-8") as fh:
             fh.write(sep + "\n".join(lines) + "\n")
 
+    def log_interaction(
+        self,
+        project_path: str,
+        kind: str,
+        summary: str,
+        *,
+        task_id: str = "",
+        parent_thread_id: str = "",
+        child_thread_id: str = "",
+        worker_name: str = "",
+        worker_role: str = "",
+        worker_model: str = "",
+        status: str = "info",
+        clause_ids: Any = None,
+        detail: str = "",
+        files: Any = None,
+        verification: str = "",
+    ) -> dict[str, Any]:
+        """Record a human-readable Orchestrator <-> Worker interaction milestone."""
+        norm_proj = normalize_project_path(project_path) if project_path else ""
+        clean_kind = str(kind or "").strip().lower()
+        if clean_kind not in VALID_INTERACTION_KINDS:
+            raise StoreError(f"Invalid interaction kind '{kind}', expected one of {VALID_INTERACTION_KINDS}")
+        clean_status = str(status or "info").strip().lower() or "info"
+        if clean_status not in VALID_INTERACTION_STATUSES:
+            raise StoreError(
+                f"Invalid interaction status '{status}', expected one of {VALID_INTERACTION_STATUSES}"
+            )
+        clean_summary = str(summary or "").strip()
+        if not clean_summary:
+            raise StoreError("Interaction summary cannot be empty")
+
+        norm_clauses = self._parse_clause_ids(clause_ids)
+        norm_files = self._parse_file_list(files)
+        raw_tid = task_id.strip()
+        raw_pid = parent_thread_id.strip()
+        now = utc_now_iso()
+
+        with self._locked_conn() as conn:
+            resolved_task_id = self._normalize_task_ref(raw_tid) if raw_tid else ""
+            resolved_parent_id = raw_pid
+
+            if resolved_task_id:
+                if not resolved_parent_id:
+                    t_row = conn.execute(
+                        "SELECT thread_id FROM tasks WHERE id = ?", (resolved_task_id,)
+                    ).fetchone()
+                    if t_row and t_row["thread_id"]:
+                        resolved_parent_id = str(t_row["thread_id"])
+            elif resolved_parent_id:
+                t_row = conn.execute(
+                    "SELECT id FROM tasks WHERE thread_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    (resolved_parent_id,),
+                ).fetchone()
+                if t_row:
+                    resolved_task_id = str(t_row["id"])
+            elif norm_proj:
+                t_row = conn.execute(
+                    """
+                    SELECT id, thread_id FROM tasks
+                    WHERE project_path = ? AND status IN ('running', 'waiting_human')
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (norm_proj,),
+                ).fetchone()
+                if t_row:
+                    resolved_task_id = str(t_row["id"])
+                    if t_row["thread_id"]:
+                        resolved_parent_id = str(t_row["thread_id"])
+
+            int_id = self._next_id(conn, "interactions", "int")
+            conn.execute(
+                """
+                INSERT INTO interactions(
+                    id, project_path, task_id, parent_thread_id, child_thread_id,
+                    worker_name, worker_role, worker_model, kind, status,
+                    clause_ids_json, summary, detail, files_json, verification, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int_id,
+                    norm_proj,
+                    resolved_task_id,
+                    resolved_parent_id,
+                    child_thread_id.strip(),
+                    worker_name.strip(),
+                    worker_role.strip(),
+                    worker_model.strip(),
+                    clean_kind,
+                    clean_status,
+                    json.dumps(norm_clauses, ensure_ascii=False),
+                    clean_summary,
+                    detail.strip(),
+                    json.dumps(norm_files, ensure_ascii=False),
+                    verification.strip(),
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM interactions WHERE id = ?", (int_id,)).fetchone()
+            return self._row_to_interaction(row)
+
+    def list_interactions(
+        self,
+        project_path: str | None = None,
+        task_id: str | None = None,
+        parent_thread_id: str | None = None,
+        kind: str | None = None,
+        limit: int = 100,
+        ascending: bool = False,
+        match_either: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List recorded interaction audit milestones with flexible task/thread filtering."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_path:
+            clauses.append("project_path = ?")
+            params.append(normalize_project_path(project_path))
+        if kind and kind != "all":
+            clean_kind = kind.strip().lower()
+            if clean_kind not in VALID_INTERACTION_KINDS:
+                raise StoreError(f"Invalid interaction kind filter: {kind}")
+            clauses.append("kind = ?")
+            params.append(clean_kind)
+
+        clean_tid = self._normalize_task_ref(task_id) if (task_id and task_id.strip()) else ""
+        clean_pid = parent_thread_id.strip() if (parent_thread_id and parent_thread_id.strip()) else ""
+        if match_either and clean_tid and clean_pid:
+            clauses.append("(task_id = ? OR parent_thread_id = ?)")
+            params.extend([clean_tid, clean_pid])
+        else:
+            if clean_tid:
+                clauses.append("task_id = ?")
+                params.append(clean_tid)
+            if clean_pid:
+                clauses.append("parent_thread_id = ?")
+                params.append(clean_pid)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "ASC" if ascending else "DESC"
+        sql = f"SELECT * FROM interactions {where} ORDER BY created_at {order}, id {order} LIMIT ?"
+        params.append(max(1, int(limit)))
+
+        with self._locked_conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_interaction(r) for r in rows]
+
     def health_check(self) -> dict[str, Any]:
         """Verify SQLite read/write and lock acquisition."""
         with self._locked_conn() as conn:
             esc_row = conn.execute("SELECT COUNT(*) AS cnt FROM escalations").fetchone()
             dec_row = conn.execute("SELECT COUNT(*) AS cnt FROM decisions").fetchone()
             task_row = conn.execute("SELECT COUNT(*) AS cnt FROM tasks").fetchone()
+            int_row = conn.execute("SELECT COUNT(*) AS cnt FROM interactions").fetchone()
         return {
             "ok": True,
             "db_path": str(self.db_path),
             "escalations": int(esc_row["cnt"]) if esc_row else 0,
             "decisions": int(dec_row["cnt"]) if dec_row else 0,
             "tasks": int(task_row["cnt"]) if task_row else 0,
+            "interactions": int(int_row["cnt"]) if int_row else 0,
         }
 
 
@@ -998,6 +1274,165 @@ def format_worker_model_guidance(effective_models: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def build_clause_tracker(
+    task: dict[str, Any] | None,
+    interactions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Compute per-clause verification state across R/X/C goal contract entries."""
+    if not task:
+        return []
+
+    ordered_events = sorted(
+        interactions or [],
+        key=lambda ev: (str(ev.get("created_at") or ""), str(ev.get("id") or "")),
+    )
+
+    groups = (
+        ("requirement", task.get("requirements") or []),
+        ("redline", task.get("redlines") or []),
+        ("acceptance", task.get("acceptance_cases") or []),
+    )
+    tracked: list[dict[str, Any]] = []
+    for category, items in groups:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip().upper()
+            text = str(item.get("text") or "").strip()
+            if not cid or not text:
+                continue
+
+            matched = [
+                ev
+                for ev in ordered_events
+                if cid in {str(c).strip().upper() for c in (ev.get("clause_ids") or [])}
+            ]
+            if not matched:
+                tracked.append(
+                    {
+                        "id": cid,
+                        "category": category,
+                        "text": text,
+                        "status": "pending",
+                        "workers": [],
+                        "eventCount": 0,
+                        "eventIds": [],
+                        "lastSummary": "",
+                        "lastVerification": "",
+                        "lastKind": "",
+                    }
+                )
+                continue
+
+            latest = matched[-1]
+            latest_status = str(latest.get("status") or "info").lower()
+            latest_kind = str(latest.get("kind") or "").lower()
+
+            last_pass_idx = -1
+            for idx, ev in enumerate(matched):
+                ev_kind = str(ev.get("kind") or "").lower()
+                ev_status = str(ev.get("status") or "").lower()
+                if ev_kind in ("review", "accept") and ev_status == "pass":
+                    last_pass_idx = idx
+
+            has_subsequent_issue = any(
+                str(ev.get("status") or "").lower() in ("fail", "blocked", "warn")
+                or str(ev.get("kind") or "").lower() == "rework"
+                for ev in matched[last_pass_idx + 1 :]
+            ) if last_pass_idx >= 0 else False
+
+            if latest_status in ("fail", "blocked", "warn") or latest_kind == "rework":
+                status = "attention"
+            elif last_pass_idx >= 0 and not has_subsequent_issue:
+                status = "verified"
+            else:
+                status = "in_progress"
+
+            workers: list[str] = []
+            seen_workers: set[str] = set()
+            last_verif = ""
+            for ev in matched:
+                wname = str(ev.get("worker_name") or "").strip()
+                if wname and wname not in seen_workers:
+                    seen_workers.add(wname)
+                    workers.append(wname)
+                verif = str(ev.get("verification") or "").strip()
+                if verif:
+                    last_verif = verif
+
+            tracked.append(
+                {
+                    "id": cid,
+                    "category": category,
+                    "text": text,
+                    "status": status,
+                    "workers": workers,
+                    "eventCount": len(matched),
+                    "eventIds": [str(ev.get("id") or "") for ev in matched],
+                    "lastSummary": str(latest.get("summary") or ""),
+                    "lastVerification": str(latest.get("verification") or last_verif),
+                    "lastKind": latest_kind,
+                }
+            )
+    return tracked
+
+
+def format_trust_and_audit_guidance(
+    trust_mode: str,
+    task_id: str = "",
+    has_contract: bool = False,
+) -> str:
+    """Build mandatory Trust Mode guardrails & human-readable interaction audit instructions."""
+    mode = normalize_trust_mode(trust_mode)
+    task_flag = f" --task {task_id}" if task_id else ""
+    clause_hint = (
+        "Reference exact clause IDs (`R1`, `X1`, `C1`) in `clause_ids` on every milestone. "
+        if has_contract
+        else ""
+    )
+    audit_base = (
+        "Record concise human-readable interaction milestones via `orch_log_interaction` "
+        f"(fallback CLI: `t3ctl gate log --project .{task_flag} --kind <plan|delegate|rework|review|accept|assumption> "
+        "--worker \"...\" --model \"...\" --clause R1 --summary \"...\"`), covering `plan`, `delegate`, `rework`, "
+        "`review`, `accept`, and any silent `assumption`. Include `files` touched and real `verification` output.\n"
+        + clause_hint
+    ).strip()
+
+    if mode == "strict":
+        return (
+            "Trust Mode is **`strict` (Beginner / High-Assurance Gate)**:\n"
+            "1. **Mandatory Pre-Execution Plan Gate**: BEFORE spawning any code-editing worker, decompose the goal, "
+            "log `orch_log_interaction(kind=\"plan\", ...)` AND call `orch_escalate_to_human` with a title starting "
+            f"`[Plan Approval]` (options: `A: Approve plan & proceed`, `B: Adjust plan (see note)`, `recommended: \"A\"`), "
+            "listing subtask split, clause mapping (`R/X/C`), target files, and worker model(s). Wait for approval before editing code.\n"
+            "2. **Mandatory Independent Read-Only Reviewer Audit**: After workers finish and tests pass, spawn a separate "
+            "read-only Reviewer worker (`role: \"review\"`) to audit `git diff` and tests against every `R/X/C` clause "
+            "(checking missed requirements, silent downgrades, fake mocks, weakened tests) and log raw findings via "
+            "`orch_log_interaction(kind=\"review\", ...)`.\n"
+            "3. **Human-Readable Audit Ledger**: " + audit_base + "\n"
+            "4. **Structured Final Report**: End your final reply with (a) Clause Traceability Table, "
+            "(b) 3-line summary per worker (assigned scope, issues/rework, acceptance evidence), and "
+            "(c) Assumptions / Deviations list (state `None` if none)."
+        )
+
+    if mode == "balanced":
+        return (
+            "Trust Mode is **`balanced`**:\n"
+            "1. **No Pre-Execution Pause**: Start executing after decomposition unless hitting a Tier-2 gate.\n"
+            "2. **Mandatory Independent Read-Only Reviewer Audit**: Before declaring completion, spawn a separate "
+            "read-only Reviewer worker (`role: \"review\"`) to check `git diff` and tests for missed clauses, silent downgrades, "
+            "or weakened assertions, and log findings via `orch_log_interaction(kind=\"review\", ...)`.\n"
+            "3. **Human-Readable Audit Ledger**: " + audit_base + "\n"
+            "4. **Compact Delivery Report**: Include a Clause Traceability & Assumptions summary in your final reply."
+        )
+
+    return (
+        "Trust Mode is **`autonomous`**:\n"
+        "1. Proceed autonomously within Tier-0/Tier-1 boundaries without extra checkpoints.\n"
+        "2. **Audit Trail**: " + audit_base
+    )
+
+
 def build_orchestrator_prompt(
     goal: str,
     project_path: str,
@@ -1006,8 +1441,12 @@ def build_orchestrator_prompt(
     *,
     cfg: Config | None = None,
     effective_models: dict[str, Any] | None = None,
+    trust_mode: str = "",
+    requirements: list[dict[str, str]] | None = None,
+    redlines: list[dict[str, str]] | None = None,
+    acceptance_cases: list[dict[str, str]] | None = None,
 ) -> str:
-    """Wrap a user goal with Orchestrator policy, worker model guidance, and dual-channel gate tools."""
+    """Wrap a user goal with Orchestrator policy, goal contract clauses, trust gates, and worker model guidance."""
     proj_dir = Path(project_path)
     policy_path = proj_dir / ".orchestrator" / "POLICY.md"
     if not policy_path.is_file():
@@ -1021,6 +1460,30 @@ def build_orchestrator_prompt(
     active_cfg = cfg or store._get_config()
     eff = effective_models or resolve_effective_models(active_cfg, project_path)
     worker_guidance = format_worker_model_guidance(eff)
+    effective_trust = normalize_trust_mode(trust_mode or active_cfg.trust_mode)
+
+    reqs = requirements or []
+    reds = redlines or []
+    cases = acceptance_cases or []
+    has_contract = bool(reqs or reds or cases)
+
+    contract_section = ""
+    if has_contract:
+        c_lines = ["## Goal Contract (Traceable Clauses)"]
+        if reqs:
+            c_lines.append("### Requirements")
+            c_lines.extend(f"- [{item['id']}] {item['text']}" for item in reqs)
+        if reds:
+            c_lines.append("### Redlines (Do Not Violate)")
+            c_lines.extend(f"- [{item['id']}] {item['text']}" for item in reds)
+        if cases:
+            c_lines.append("### Key Acceptance Cases")
+            c_lines.extend(f"- [{item['id']}] {item['text']}" for item in cases)
+        contract_section = "\n".join(c_lines) + "\n\n"
+
+    trust_guidance = format_trust_and_audit_guidance(
+        effective_trust, task_id=task_id, has_contract=has_contract
+    )
 
     recent_decisions = store.list_decisions(project_path=project_path, limit=8)
     dec_lines = [
@@ -1034,7 +1497,9 @@ def build_orchestrator_prompt(
     return (
         "You are the **Orchestrator** for this project.\n\n"
         f"## Target Goal\n{goal.strip()}\n"
-        f"{task_line}\n- **Project Path:** `{project_path}`\n\n"
+        f"{task_line}\n- **Project Path:** `{project_path}`\n- **Trust Mode:** `{effective_trust}`\n\n"
+        f"{contract_section}"
+        f"## Trust Mode & Interaction Audit Policy ({effective_trust})\n{trust_guidance}\n\n"
         "## Operating Rules (Dual-Channel Gate: MCP preferred, CLI fallback)\n"
         "1. Load policy & decisions first via `orch_get_policy` (fallback: `t3ctl gate policy --project .` or read `.orchestrator/POLICY.md`), "
         "and check `orch_ledger_ready` if Beads is active.\n"
@@ -1062,13 +1527,14 @@ def dispatch_task_to_t3(
     wait: bool = False,
     cfg: Config | None = None,
 ) -> dict[str, Any]:
-    """Start a T3 thread for a stored task with resolved model tiering and bind thread_id."""
+    """Start a T3 thread for a stored task with resolved model tiering, trust mode, and bind thread_id."""
     task = store.get_task(task_id)
     if task is None:
         raise StoreError(f"Task '{task_id}' not found")
 
     active_cfg = cfg or store._get_config()
     eff: dict[str, Any] | None = None
+    effective_trust = normalize_trust_mode(task.get("trust_mode") or active_cfg.trust_mode)
     if orchestrator:
         eff = resolve_effective_models(
             active_cfg,
@@ -1088,6 +1554,10 @@ def dispatch_task_to_t3(
             task_id=task["id"],
             cfg=active_cfg,
             effective_models=eff,
+            trust_mode=effective_trust,
+            requirements=task.get("requirements"),
+            redlines=task.get("redlines"),
+            acceptance_cases=task.get("acceptance_cases"),
         )
     else:
         provider = task.get("provider") or None
@@ -1110,4 +1580,9 @@ def dispatch_task_to_t3(
     )
     tid = str(result.get("threadId") or "").strip()
     updated = store.update_task(task["id"], status="running", thread_id=tid)
-    return {"task": updated, "result": result, "effectiveModels": eff}
+    return {
+        "task": updated,
+        "result": result,
+        "effectiveModels": eff,
+        "trustMode": effective_trust,
+    }

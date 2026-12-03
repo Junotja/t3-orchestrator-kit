@@ -121,11 +121,12 @@
       font-family: var(--font-mono);
       font-weight: 600;
     }
-    .pill-critical, .pill-high, .pill-failed, .pill-P0 { background: var(--danger-soft); color: var(--danger); }
-    .pill-ambiguity, .pill-waiting, .pill-waiting_human, .pill-circuit_breaker, .pill-P1 { background: var(--warn-soft); color: var(--warn); }
-    .pill-running, .pill-completed, .pill-done { background: var(--ok-soft); color: var(--ok); }
-    .pill-idle, .pill-queued, .pill-tier1_auto, .pill-P2, .pill-cancelled { background: var(--primary-soft); color: #9fc0ff; }
+    .pill-critical, .pill-high, .pill-failed, .pill-P0, .pill-attention, .pill-rework, .pill-fail, .pill-blocked { background: var(--danger-soft); color: var(--danger); }
+    .pill-ambiguity, .pill-waiting, .pill-waiting_human, .pill-circuit_breaker, .pill-P1, .pill-warn, .pill-assumption, .pill-strict { background: var(--warn-soft); color: var(--warn); }
+    .pill-running, .pill-completed, .pill-done, .pill-verified, .pill-pass, .pill-accept, .pill-balanced { background: var(--ok-soft); color: var(--ok); }
+    .pill-idle, .pill-queued, .pill-tier1_auto, .pill-P2, .pill-cancelled, .pill-plan, .pill-delegate, .pill-review, .pill-in_progress, .pill-autonomous { background: var(--primary-soft); color: #9fc0ff; }
     .pill-tier2_human { background: var(--warn-soft); color: var(--warn); }
+    .pill-pending { background: rgba(147, 161, 184, 0.16); color: var(--muted); }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -285,7 +286,28 @@
       border-radius: 12px;
       padding: 18px;
     }
+    .modal-wide { max-width: 780px; }
     .modal h2 { margin: 0 0 12px; font-size: 16px; }
+    .subtabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin: 10px 0 12px;
+    }
+    .clause-item {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      margin-bottom: 8px;
+    }
+    .timeline-item {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      margin-bottom: 8px;
+    }
     .field { margin-bottom: 10px; }
     .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
     .proj-item {
@@ -373,6 +395,32 @@
         <label for="goalText">任务目标与验收要求</label>
         <textarea id="goalText" placeholder="描述最终目标与约束，统筹 Agent 会拆解并派发子线程..."></textarea>
       </div>
+      <div class="field">
+        <label for="goalTrustMode">信任门禁模式（决定是否派工前停下来确认计划 &amp; 独立审查）</label>
+        <select id="goalTrustMode">
+          <option value="">跟随全局设置</option>
+          <option value="strict">strict · 新手高保真（派工前先停下确认计划 + 独立 Reviewer + 审计战报）</option>
+          <option value="balanced">balanced · 平衡模式（不卡动工，保留交互战报 + 独立 Reviewer）</option>
+          <option value="autonomous">autonomous · 巡航模式（仅拦 Tier-2 硬门禁 + 轻量交互日志）</option>
+        </select>
+      </div>
+      <details id="goalContractDetails">
+        <summary>目标契约（可选：每行一条，自动编号 R1 / X1 / C1 供全程追踪与 Reviewer 验收）</summary>
+        <div style="margin-top:8px;">
+          <div class="field">
+            <label for="goalRequirements">关键要求（Requirements · 每行一条 -> R1, R2...）</label>
+            <textarea id="goalRequirements" placeholder="例如：&#10;支持旧版 config.json 自动兼容&#10;返回结构化 JSON 错误提示"></textarea>
+          </div>
+          <div class="field">
+            <label for="goalRedlines">不可变红线（Redlines · 每行一条 -> X1, X2...）</label>
+            <textarea id="goalRedlines" placeholder="例如：&#10;禁止删除或放宽已有单元测试断言&#10;禁止修改公开 CLI 参数名"></textarea>
+          </div>
+          <div class="field">
+            <label for="goalAcceptance">关键验收用例（Acceptance Cases · 每行一个 -> C1, C2...）</label>
+            <textarea id="goalAcceptance" placeholder="例如：&#10;空输入或缺失字段时返回 400 且不崩溃"></textarea>
+          </div>
+        </div>
+      </details>
       <details>
         <summary>高级执行参数（可选：覆盖本次任务的 Provider / Model / Options / Worktree）</summary>
         <div class="grid-2" style="margin-top:8px;">
@@ -421,6 +469,14 @@
       <div class="field">
         <label for="setT3WebPort">T3 Code 本地默认端口</label>
         <input id="setT3WebPort" type="number" min="1" max="65535" value="3773" />
+      </div>
+      <div class="field">
+        <label for="setTrustMode">全局默认信任模式（Trust Mode）</label>
+        <select id="setTrustMode">
+          <option value="strict">strict · 动工前先确认计划 + 独立 Reviewer 复核 + 人话交互战报（推荐新手）</option>
+          <option value="balanced">balanced · 直接动工，保留独立 Reviewer 复核 + 人话交互战报</option>
+          <option value="autonomous">autonomous · 自主巡航，仅在 Tier-2 硬门禁时打扰你</option>
+        </select>
       </div>
 
       <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
@@ -495,6 +551,28 @@
     </div>
   </div>
 
+  <!-- Interaction Audit Modal -->
+  <div id="auditModal" class="modal-backdrop">
+    <div class="modal modal-wide">
+      <div class="card-header">
+        <div class="row" style="margin-top:0;">
+          <h2 id="auditTitle" style="margin:0;">交互审计</h2>
+          <span id="auditTrustPill" class="pill pill-strict" style="display:none;">strict</span>
+        </div>
+        <div class="row" style="margin-top:0;">
+          <button id="auditRefreshBtn" type="button">刷新</button>
+          <button id="auditCloseBtn" type="button">关闭</button>
+        </div>
+      </div>
+      <div id="auditSubMeta" class="meta" style="margin-bottom:6px;"></div>
+      <div class="subtabs">
+        <button id="auditSubTimelineBtn" class="filter-btn active" type="button">人话交互战报 &amp; 条款追踪</button>
+        <button id="auditSubConvsBtn" class="filter-btn" type="button">父子线程原始对话</button>
+      </div>
+      <div id="auditBody"></div>
+    </div>
+  </div>
+
   <!-- Auth Modal -->
   <div id="authModal" class="modal-backdrop">
     <div class="modal">
@@ -527,6 +605,29 @@
         selectedOptions: {},
         notesByEsc: {},
         decisionFilterProject: "",
+        auditTarget: null,
+        auditData: null,
+        auditTab: "timeline",
+      };
+
+      const KIND_LABELS = {
+        plan: "拆解计划",
+        delegate: "派单给 Worker",
+        rework: "打回返工",
+        review: "独立审查",
+        accept: "验收放行",
+        assumption: "自主假设",
+      };
+      const CLAUSE_STATUS_LABELS = {
+        pending: "待开始",
+        in_progress: "推进中",
+        attention: "需关注",
+        verified: "已验证",
+      };
+      const CATEGORY_LABELS = {
+        requirement: "要求",
+        redline: "红线",
+        acceptance: "用例",
       };
 
       function el(tag, props, children) {
@@ -618,8 +719,217 @@
         if (active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return true;
         if (document.getElementById("newGoalModal").classList.contains("open")) return true;
         if (document.getElementById("settingsModal").classList.contains("open")) return true;
+        if (document.getElementById("auditModal").classList.contains("open")) return true;
         if (document.getElementById("authModal").classList.contains("open")) return true;
         return false;
+      }
+
+      async function refreshAuditModal() {
+        if (!state.auditTarget) return;
+        const t = state.auditTarget;
+        const url = t.taskId
+          ? ("/tasks/" + encodeURIComponent(t.taskId) + "/audit?messages=8")
+          : ("/threads/" + encodeURIComponent(t.threadId) + "/audit?messages=8");
+        state.auditData = await apiFetch(url);
+        renderAuditModal();
+      }
+
+      async function openAuditModal(target) {
+        state.auditTarget = target;
+        state.auditTab = "timeline";
+        document.getElementById("auditBody").textContent = "加载交互审计中...";
+        document.getElementById("auditModal").classList.add("open");
+        try {
+          await refreshAuditModal();
+        } catch (err) {
+          document.getElementById("auditBody").textContent = "加载失败: " + err.message;
+        }
+      }
+
+      function renderAuditModal() {
+        const data = state.auditData;
+        if (!data) return;
+        const task = data.task;
+        const titleText = task
+          ? ("交互审计 · " + task.id + " · " + task.title)
+          : ("交互审计 · " + (data.rootThreadId || "").slice(0, 8));
+        document.getElementById("auditTitle").textContent = titleText;
+
+        const trustMode = data.effectiveTrustMode || "strict";
+        const trustPill = document.getElementById("auditTrustPill");
+        trustPill.textContent = "trust=" + trustMode;
+        trustPill.className = "pill pill-" + trustMode;
+        trustPill.style.display = "inline-block";
+
+        const clauses = data.clauses || [];
+        const timeline = data.timeline || [];
+        const convs = data.threadConversations || [];
+        document.getElementById("auditSubMeta").textContent =
+          "条款 " + clauses.length +
+          " · 战报时间线 " + timeline.length +
+          " · 关联线程 " + convs.length +
+          (data.rootThreadId ? (" · root=" + data.rootThreadId.slice(0, 8)) : "");
+
+        document.getElementById("auditSubTimelineBtn").classList.toggle("active", state.auditTab === "timeline");
+        document.getElementById("auditSubConvsBtn").classList.toggle("active", state.auditTab === "conversations");
+
+        const body = document.getElementById("auditBody");
+        body.textContent = "";
+
+        if (state.auditTab === "timeline") {
+          if (clauses.length > 0) {
+            const cCard = el("div", { className: "card" }, [
+              el("div", { className: "card-title", textContent: "目标条款追踪 (" + clauses.length + ")" }),
+            ]);
+            clauses.forEach((cl) => {
+              const stLabel = CLAUSE_STATUS_LABELS[cl.status] || cl.status;
+              const catLabel = CATEGORY_LABELS[cl.category] || cl.category;
+              const workersTxt = (cl.workers && cl.workers.length) ? ("责任人: " + cl.workers.join(", ")) : "尚未认领";
+              cCard.appendChild(
+                el("div", { className: "clause-item" }, [
+                  el("div", { className: "card-header" }, [
+                    el("div", { className: "row", style: "margin-top:0;" }, [
+                      el("span", { className: "pill pill-idle", textContent: cl.id + " · " + catLabel }),
+                      el("span", { className: "pill pill-" + (cl.status || "pending"), textContent: stLabel }),
+                    ]),
+                    el("span", { className: "meta", textContent: workersTxt + " · 交互 " + (cl.eventCount || 0) }),
+                  ]),
+                  el("div", { textContent: cl.text }),
+                  cl.lastVerification
+                    ? el("div", { className: "meta", style: "margin-top:4px;color:var(--ok);", textContent: "验收: " + cl.lastVerification })
+                    : null,
+                ])
+              );
+            });
+            body.appendChild(cCard);
+          }
+
+          if (timeline.length === 0) {
+            body.appendChild(
+              el("div", {
+                className: "empty",
+                textContent: "暂未记录结构化交互战报。如线程已在运行，可切换上方「父子线程原始对话」查看实时消息，或等待统筹调用 orch_log_interaction。",
+              })
+            );
+            return;
+          }
+
+          timeline.forEach((entry) => {
+            if (entry.entryType === "escalation") {
+              body.appendChild(
+                el("div", { className: "timeline-item" }, [
+                  el("div", { className: "card-header" }, [
+                    el("div", { className: "row", style: "margin-top:0;" }, [
+                      el("span", { className: "pill pill-tier2_human", textContent: "人类拍板 · " + entry.id }),
+                      el("span", { className: "pill pill-" + (entry.status === "resolved" ? "verified" : "waiting"), textContent: entry.status }),
+                    ]),
+                    el("span", { className: "meta", textContent: formatAge(entry.created_at) }),
+                  ]),
+                  el("div", { style: "font-weight:600;", textContent: entry.title }),
+                  entry.summary ? el("div", { className: "summary", textContent: entry.summary }) : null,
+                  entry.human_choice
+                    ? el("div", { className: "meta", style: "color:var(--ok);", textContent: "人类选择: " + entry.human_choice + (entry.human_note ? (" · " + entry.human_note) : "") })
+                    : null,
+                ])
+              );
+              return;
+            }
+
+            if (entry.entryType === "decision") {
+              body.appendChild(
+                el("div", { className: "timeline-item" }, [
+                  el("div", { className: "card-header" }, [
+                    el("div", { className: "row", style: "margin-top:0;" }, [
+                      el("span", { className: "pill pill-tier1_auto", textContent: "Tier-1 决策 · " + entry.id }),
+                    ]),
+                    el("span", { className: "meta", textContent: formatAge(entry.created_at) }),
+                  ]),
+                  el("div", { style: "font-weight:600;", textContent: entry.topic + " → " + entry.choice }),
+                  entry.rationale ? el("div", { className: "meta", style: "margin-top:4px;", textContent: entry.rationale }) : null,
+                ])
+              );
+              return;
+            }
+
+            const kindLabel = KIND_LABELS[entry.kind] || entry.kind;
+            const headLeft = [
+              el("span", { className: "pill pill-" + (entry.kind || "delegate"), textContent: kindLabel + " · " + entry.id }),
+              el("span", { className: "pill pill-" + (entry.status || "info"), textContent: entry.status || "info" }),
+            ];
+            (entry.clause_ids || []).forEach((cid) => {
+              headLeft.push(el("span", { className: "pill pill-idle", textContent: cid }));
+            });
+
+            const metaBits = [];
+            if (entry.worker_name) metaBits.push(entry.worker_name);
+            if (entry.worker_role) metaBits.push(entry.worker_role);
+            if (entry.worker_model) metaBits.push(entry.worker_model);
+            metaBits.push(formatAge(entry.created_at));
+
+            body.appendChild(
+              el("div", { className: "timeline-item" }, [
+                el("div", { className: "card-header" }, [
+                  el("div", { className: "row", style: "margin-top:0;" }, headLeft),
+                  el("span", { className: "meta", textContent: metaBits.join(" · ") }),
+                ]),
+                el("div", { textContent: entry.summary }),
+                entry.detail ? el("div", { className: "summary", style: "margin-top:6px;margin-bottom:4px;", textContent: entry.detail }) : null,
+                (entry.files && entry.files.length)
+                  ? el("div", { className: "meta", style: "margin-top:4px;", textContent: "涉及文件: " + entry.files.join(", ") })
+                  : null,
+                entry.verification
+                  ? el("div", { className: "meta", style: "margin-top:4px;color:var(--ok);", textContent: "验证: " + entry.verification })
+                  : null,
+              ])
+            );
+          });
+          return;
+        }
+
+        // Conversations sub-tab
+        if (convs.length === 0) {
+          body.appendChild(el("div", { className: "empty", textContent: "该任务尚未绑定 T3 线程或暂无可读消息。" }));
+          return;
+        }
+        const ov = state.overview || {};
+        convs.forEach((tc) => {
+          if (tc.error) {
+            body.appendChild(
+              el("div", { className: "card" }, [
+                el("div", { className: "meta", textContent: (tc.role === "orchestrator" ? "统筹 " : "子Agent ") + (tc.threadId || "").slice(0, 8) + " 读取失败: " + tc.error }),
+              ])
+            );
+            return;
+          }
+          const th = tc.thread || {};
+          const roleText = tc.role === "orchestrator" ? "统筹" : "子Agent";
+          const roleCls = tc.role === "orchestrator" ? "pill-tier2_human" : "pill-queued";
+          const cCard = el("div", { className: "card" }, [
+            el("div", { className: "card-header" }, [
+              el("div", { className: "row", style: "margin-top:0;" }, [
+                el("span", { className: "pill " + roleCls, textContent: roleText }),
+                el("span", { className: "pill pill-" + (th.status || "idle"), textContent: th.status || "unknown" }),
+                el("span", { className: "meta", textContent: (th.threadId || "").slice(0, 8) + " · " + (th.model || "-") }),
+              ]),
+              el("div", { className: "row", style: "margin-top:0;" }, makeThreadOpenLinks(th, ov)),
+            ]),
+            el("div", { className: "card-title", textContent: th.title || "(untitled)" }),
+          ]);
+          const msgs = tc.messages || [];
+          if (msgs.length === 0) {
+            cCard.appendChild(el("div", { className: "meta", textContent: "(暂无消息)" }));
+          } else {
+            msgs.forEach((m) => {
+              cCard.appendChild(
+                el("div", { className: "msg-item" }, [
+                  el("div", { className: "msg-role", textContent: String(m.role || "unknown").toUpperCase() }),
+                  el("div", { textContent: m.text || "" }),
+                ])
+              );
+            });
+          }
+          body.appendChild(cCard);
+        });
       }
 
       async function refreshAll() {
@@ -862,11 +1172,27 @@
 
         filtered.forEach((task) => {
           const projName = baseName(task.project_path);
+          const effTrust = task.effectiveTrustMode || ov.trustMode || "strict";
+          const reqLen = (task.requirements || []).length;
+          const redLen = (task.redlines || []).length;
+          const caseLen = (task.acceptance_cases || []).length;
+          const intCnt = Number(task.interactionCount || 0);
           const metaParts = [task.id, projName, formatAge(task.updated_at)];
           if (task.thread_id) metaParts.push("thread=" + task.thread_id.slice(0, 6));
           if (task.threadStatus) metaParts.push("t3=" + task.threadStatus);
+          if (reqLen) metaParts.push("R" + reqLen);
+          if (redLen) metaParts.push("X" + redLen);
+          if (caseLen) metaParts.push("C" + caseLen);
+          if (intCnt) metaParts.push("交互 " + intCnt);
 
           const actions = [];
+          actions.push(
+            el("button", {
+              type: "button",
+              textContent: intCnt ? ("交互审计 (" + intCnt + ")") : "交互审计",
+              onClick: () => openAuditModal({ taskId: task.id }),
+            })
+          );
           if (task.status === "queued" || task.status === "failed") {
             actions.push(
               el("button", {
@@ -932,6 +1258,7 @@
                 el("div", { className: "row", style: "margin-top:0;" }, [
                   el("span", { className: "pill pill-" + task.priority, textContent: task.priority }),
                   el("span", { className: "pill pill-" + task.status, textContent: task.status }),
+                  el("span", { className: "pill pill-" + effTrust, textContent: effTrust }),
                 ]),
                 el("span", { className: "meta", textContent: metaParts.join(" · ") }),
               ]),
@@ -952,6 +1279,22 @@
           rolePill = el("span", { className: "pill pill-queued", style: "margin-left:6px;", textContent: "子Agent" });
         } else if (hasChildren || (boundThreadIds && boundThreadIds.has(th.threadId))) {
           rolePill = el("span", { className: "pill pill-tier2_human", style: "margin-left:6px;", textContent: "统筹" });
+        }
+
+        const rightSide = [
+          el("span", { className: "meta", textContent: (th._projectName || "") + " · " + (th.model || "-") + " · " + formatAge(th.updatedAt) }),
+        ];
+        if (!th.parentThreadId) {
+          rightSide.push(
+            el("button", {
+              type: "button",
+              textContent: "交互审计",
+              onClick: (ev) => {
+                ev.stopPropagation();
+                openAuditModal({ threadId: th.threadId });
+              },
+            })
+          );
         }
 
         const row = el("div", {
@@ -978,7 +1321,7 @@
             el("span", { className: "meta", style: "margin-left:8px;", textContent: (th.threadId || "").slice(0, 6) }),
             el("span", { style: "margin-left:8px;font-weight:500;", textContent: th.title || "(untitled)" }),
           ]),
-          el("div", { className: "meta", textContent: (th._projectName || "") + " · " + (th.model || "-") + " · " + formatAge(th.updatedAt) }),
+          el("div", { className: "row", style: "margin-top:0;" }, rightSide),
         ]);
         wrapper.appendChild(row);
 
@@ -1156,6 +1499,10 @@
           priority: document.getElementById("goalPriority").value,
           title: document.getElementById("goalTitle").value.trim(),
           goal,
+          trustMode: document.getElementById("goalTrustMode").value,
+          requirements: document.getElementById("goalRequirements").value.trim(),
+          redlines: document.getElementById("goalRedlines").value.trim(),
+          acceptanceCases: document.getElementById("goalAcceptance").value.trim(),
           provider: document.getElementById("goalProvider").value.trim(),
           model: document.getElementById("goalModel").value.trim(),
           options: document.getElementById("goalOptions").value.trim(),
@@ -1170,9 +1517,10 @@
         }
         try {
           await apiFetch("/tasks", { method: "POST", body: JSON.stringify(payload) });
-          ["goalText", "goalTitle", "newGoalProjPath", "newGoalProjName", "goalProvider", "goalModel", "goalOptions", "goalWorktree", "goalBranch"].forEach((id) => {
+          ["goalText", "goalTitle", "goalRequirements", "goalRedlines", "goalAcceptance", "newGoalProjPath", "newGoalProjName", "goalProvider", "goalModel", "goalOptions", "goalWorktree", "goalBranch"].forEach((id) => {
             document.getElementById(id).value = "";
           });
+          document.getElementById("goalTrustMode").value = "";
           document.getElementById("newGoalModal").classList.remove("open");
           state.tab = dispatchNow ? "fleet" : "tasks";
           await refreshAll();
@@ -1215,8 +1563,10 @@
         const ov = state.overview || {};
         const orchM = ov.orchestratorModel || {};
         const wrkM = ov.workerModel || {};
+        const tMode = ov.trustMode || "strict";
         document.getElementById("goalModelPreview").textContent =
-          "当前默认分层 · 统筹: " + formatModelLabel(orchM) +
+          "当前默认 · 信任: " + tMode +
+          " · 统筹: " + formatModelLabel(orchM) +
           " · 子Agent: " + (wrkM.mode || "project_default") +
           ((wrkM.provider && wrkM.model) ? (" (" + formatModelLabel(wrkM) + ")") : "");
         document.getElementById("newGoalModal").classList.add("open");
@@ -1234,6 +1584,7 @@
         document.getElementById("setT3WebUrl").value = ov.t3WebBaseUrl || "";
         document.getElementById("setT3WebUrl").placeholder = "自动探测: " + resolveT3BaseUrl(ov);
         document.getElementById("setT3WebPort").value = String(ov.t3WebPort || 3773);
+        document.getElementById("setTrustMode").value = ov.trustMode || "strict";
 
         const orchM = ov.orchestratorModel || {};
         document.getElementById("setOrchProvider").value = orchM.provider || "";
@@ -1260,6 +1611,7 @@
             body: JSON.stringify({
               t3WebBaseUrl: document.getElementById("setT3WebUrl").value.trim(),
               t3WebPort: Number(document.getElementById("setT3WebPort").value || 3773),
+              trustMode: document.getElementById("setTrustMode").value,
               orchestratorModel: {
                 provider: document.getElementById("setOrchProvider").value.trim(),
                 model: document.getElementById("setOrchModel").value.trim(),
@@ -1278,6 +1630,27 @@
         } catch (err) {
           showBanner(err.message);
         }
+      });
+
+      document.getElementById("auditCloseBtn").addEventListener("click", () => {
+        document.getElementById("auditModal").classList.remove("open");
+        state.auditTarget = null;
+        state.auditData = null;
+      });
+      document.getElementById("auditRefreshBtn").addEventListener("click", async () => {
+        try {
+          await refreshAuditModal();
+        } catch (err) {
+          showBanner(err.message);
+        }
+      });
+      document.getElementById("auditSubTimelineBtn").addEventListener("click", () => {
+        state.auditTab = "timeline";
+        renderAuditModal();
+      });
+      document.getElementById("auditSubConvsBtn").addEventListener("click", () => {
+        state.auditTab = "conversations";
+        renderAuditModal();
       });
       document.getElementById("addProjSubmitBtn").addEventListener("click", async () => {
         const path = document.getElementById("addProjPathInput").value.trim();

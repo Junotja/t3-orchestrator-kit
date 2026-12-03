@@ -17,6 +17,78 @@ DEFAULT_T3_WEB_PORT = 3773
 DEFAULT_INBOX_HOST = "127.0.0.1"
 DEFAULT_INBOX_PORT = 3774
 VALID_WORKER_MODES = ("project_default", "explicit", "inherit")
+VALID_TRUST_MODES = ("strict", "balanced", "autonomous")
+DEFAULT_TRUST_MODE = "strict"
+
+_CONTRACT_PREFIX_RE = re.compile(
+    r"^(?:[-*•]\s+|\d+[.)]\s+|\[[A-Za-z]\d+\]\s*[:\-：.]?\s*|[A-Za-z]\d+(?:\s*[:\-：.]\s*|\s+))"
+)
+
+
+def normalize_trust_mode(raw: Any, *, allow_empty: bool = False) -> str:
+    """Normalize and validate trust mode ('strict' | 'balanced' | 'autonomous')."""
+    cleaned = str(raw if raw is not None else "").strip().lower()
+    if not cleaned:
+        return "" if allow_empty else DEFAULT_TRUST_MODE
+    if cleaned not in VALID_TRUST_MODES:
+        raise ValueError(f"trust_mode must be one of {VALID_TRUST_MODES}, got '{cleaned}'")
+    return cleaned
+
+
+def _strip_contract_prefix(text: str) -> str:
+    cleaned = text.strip()
+    while cleaned:
+        nxt = _CONTRACT_PREFIX_RE.sub("", cleaned, count=1).strip()
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned
+
+
+def normalize_contract_items(raw: Any, prefix: str) -> list[dict[str, str]]:
+    """Normalize multi-line text or item lists into [{'id': 'R1', 'text': '...'}, ...]."""
+    if raw is None or raw == "":
+        return []
+    pref = prefix.strip().upper() or "R"
+
+    if isinstance(raw, str):
+        raw_items: list[Any] = [line for line in raw.splitlines()]
+    elif isinstance(raw, (list, tuple)):
+        raw_items = list(raw)
+    else:
+        raise ValueError(f"Unsupported contract items format: {type(raw).__name__}")
+
+    normalized: list[dict[str, str]] = []
+    used_ids: set[str] = set()
+    counter = 1
+
+    for entry in raw_items:
+        explicit_id = ""
+        if isinstance(entry, dict):
+            raw_id = str(entry.get("id") or "").strip().upper()
+            if raw_id and re.fullmatch(r"[A-Z][A-Z0-9_-]*", raw_id):
+                explicit_id = raw_id
+            raw_text = str(entry.get("text") or entry.get("label") or entry.get("description") or "")
+            cleaned = _strip_contract_prefix(raw_text) if not explicit_id else raw_text.strip()
+        else:
+            cleaned = _strip_contract_prefix(str(entry))
+
+        if not cleaned:
+            continue
+
+        if explicit_id and explicit_id not in used_ids:
+            item_id = explicit_id
+        else:
+            while True:
+                candidate = f"{pref}{counter}"
+                counter += 1
+                if candidate not in used_ids:
+                    item_id = candidate
+                    break
+        used_ids.add(item_id)
+        normalized.append({"id": item_id, "text": cleaned})
+
+    return normalized
 
 
 def default_orchestrator_model() -> dict[str, Any]:
@@ -206,6 +278,7 @@ class Config:
     t3_web_port: int = DEFAULT_T3_WEB_PORT
     orchestrator_model: dict[str, Any] = field(default_factory=default_orchestrator_model)
     worker_model: dict[str, Any] = field(default_factory=default_worker_model)
+    trust_mode: str = DEFAULT_TRUST_MODE
     projects: list[dict[str, str]] = field(default_factory=list)
     inbox_host: str = DEFAULT_INBOX_HOST
     inbox_port: int = DEFAULT_INBOX_PORT
@@ -245,6 +318,7 @@ class Config:
 
         orch_model = normalize_orchestrator_model(data.get("orchestrator_model"))
         wrk_model = normalize_worker_model(data.get("worker_model"))
+        trust_mode = normalize_trust_mode(data.get("trust_mode"))
 
         return cls(
             t3_bin=str(data.get("t3_bin") or DEFAULT_T3_BIN),
@@ -253,6 +327,7 @@ class Config:
             t3_web_port=t3_web_port,
             orchestrator_model=orch_model,
             worker_model=wrk_model,
+            trust_mode=trust_mode,
             projects=projects,
             inbox_host=str(data.get("inbox_host") or DEFAULT_INBOX_HOST),
             inbox_port=port,
@@ -268,6 +343,7 @@ class Config:
             "t3_web_port": self.t3_web_port,
             "orchestrator_model": copy.deepcopy(self.orchestrator_model),
             "worker_model": copy.deepcopy(self.worker_model),
+            "trust_mode": self.trust_mode,
             "projects": copy.deepcopy(self.projects),
             "inbox_host": self.inbox_host,
             "inbox_port": self.inbox_port,

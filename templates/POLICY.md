@@ -42,6 +42,19 @@ STOP the affected branch and escalate to the human **only** when one of these ha
    - A subtask has failed **2 consecutive worker retries** on the same root cause
    - An integration branch fails verification after **2 fix rounds**
    - Token/time budget for a sub-goal looks likely to spin without progress
+5. **Trust Mode Pre-Execution Plan Gate (`strict` mode)**
+   - In `strict` trust mode, BEFORE spawning code-editing workers, submit a `[Plan Approval]` escalation mapping `R/X/C` goal clauses to workers, file scopes, and worker models (`A: Approve plan & proceed`, `B: Adjust plan (see note)`).
+
+---
+
+## Trust Modes & Human-Readable Interaction Audit
+- **`strict` (default):** Pre-execution `[Plan Approval]` gate + `orch_log_interaction` audit milestones + mandatory independent read-only Reviewer worker audit (`role: "review"`) + Clause Traceability Table in final delivery.
+- **`balanced`:** No pre-execution pause; keeps `orch_log_interaction` audit milestones + mandatory independent read-only Reviewer worker audit.
+- **`autonomous`:** Full autonomy inside Tier-0/Tier-1 boundaries + lightweight `delegate` / `accept` / `assumption` audit logging.
+
+Every `orch_log_interaction` / `t3ctl gate log` entry (`plan`, `delegate`, `rework`, `review`, `accept`, `assumption`) should stay concise (1–2 plain sentences) and reference explicit clause IDs (`R1`, `X1`, `C1`), files, and real verification results.
+
+---
 
 ### Escalation Packaging Rule
 Every `orch_escalate_to_human` call MUST be formatted for a **10-second mobile SSH / `/inbox` decision**:

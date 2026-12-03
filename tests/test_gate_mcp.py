@@ -92,6 +92,36 @@ class TestGateMCP(unittest.TestCase):
                 "method": "tools/call",
                 "params": {"name": "orch_ledger_ready", "arguments": {"project": str(self.proj_dir)}},
             },
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "orch_log_interaction",
+                    "arguments": {
+                        "project": str(self.proj_dir),
+                        "parent_thread_id": "aaaa1111",
+                        "child_thread_id": "bbbb2222",
+                        "worker_name": "worker-api",
+                        "worker_role": "implementation",
+                        "worker_model": "antigravity/claude-sonnet-5-5",
+                        "kind": "delegate",
+                        "status": "in_progress",
+                        "clause_ids": ["R1"],
+                        "summary": "Delegated JWT endpoint refactor",
+                        "files": ["api/auth.py"],
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "orch_list_interactions",
+                    "arguments": {"project": str(self.proj_dir), "parent_thread_id": "aaaa1111"},
+                },
+            },
         ]
 
         stdin_payload = "\n".join(json.dumps(r) for r in requests) + "\n"
@@ -111,8 +141,8 @@ class TestGateMCP(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-        # 8 requests with id (notification produces 0 replies)
-        self.assertEqual(len(lines), 8, msg=f"Unexpected stdout lines: {proc.stdout}")
+        # 10 requests with id (notification produces 0 replies)
+        self.assertEqual(len(lines), 10, msg=f"Unexpected stdout lines: {proc.stdout}")
 
         responses = {obj["id"]: obj for obj in (json.loads(ln) for ln in lines)}
         self.assertEqual(responses[1]["result"]["protocolVersion"], "2024-11-05")
@@ -127,6 +157,8 @@ class TestGateMCP(unittest.TestCase):
                 "orch_check_escalation",
                 "orch_list_escalations",
                 "orch_ledger_ready",
+                "orch_log_interaction",
+                "orch_list_interactions",
             ],
         )
 
@@ -134,6 +166,8 @@ class TestGateMCP(unittest.TestCase):
         self.assertIn("Never touch prod DB", policy_out["policy_markdown"])
         self.assertIn("model_tiering", policy_out)
         self.assertIn("worker_model_guidance", policy_out)
+        self.assertEqual(policy_out["trust_mode"], "strict")
+        self.assertIn("trust_audit_guidance", policy_out)
 
         dec_out = json.loads(responses[4]["result"]["content"][0]["text"])
         self.assertTrue(dec_out["ok"])
@@ -153,6 +187,16 @@ class TestGateMCP(unittest.TestCase):
         ledger_out = json.loads(responses[8]["result"]["content"][0]["text"])
         self.assertFalse(ledger_out["available"])
         self.assertEqual(ledger_out["items"], [])
+
+        log_int_out = json.loads(responses[9]["result"]["content"][0]["text"])
+        self.assertTrue(log_int_out["ok"])
+        self.assertEqual(log_int_out["interaction"]["id"], "int-0001")
+        self.assertEqual(log_int_out["interaction"]["clause_ids"], ["R1"])
+
+        list_int_out = json.loads(responses[10]["result"]["content"][0]["text"])
+        self.assertTrue(list_int_out["ok"])
+        self.assertEqual(list_int_out["count"], 1)
+        self.assertEqual(list_int_out["interactions"][0]["worker_name"], "worker-api")
 
 
 if __name__ == "__main__":

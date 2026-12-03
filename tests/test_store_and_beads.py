@@ -19,6 +19,8 @@ if str(ROOT) not in sys.path:
 from t3_orch.beads_adapter import BeadsAdapter
 from t3_orch.config import (
     Config,
+    normalize_contract_items,
+    normalize_trust_mode,
     options_list_to_dict,
     resolve_effective_models,
     save_project_model_overrides,
@@ -29,7 +31,9 @@ from t3_orch.store import (
     StoreError,
     _acquire_file_lock,
     _release_file_lock,
+    build_clause_tracker,
     build_orchestrator_prompt,
+    format_trust_and_audit_guidance,
 )
 
 
@@ -398,6 +402,170 @@ class TestStoreAndBeads(unittest.TestCase):
             options=["thought_level=high"],
         )
         self.assertEqual(mtask["options"], ["thought_level=high"])
+
+    def test_v04_trust_mode_contract_interactions_audit_and_v3_migration(self) -> None:
+        # Trust mode & goal contract normalization
+        self.assertEqual(normalize_trust_mode(""), "strict")
+        self.assertEqual(normalize_trust_mode("", allow_empty=True), "")
+        self.assertEqual(normalize_trust_mode("BALANCED"), "balanced")
+        with self.assertRaises(ValueError):
+            normalize_trust_mode("unsafe")
+
+        reqs = normalize_contract_items("- [R1]: Support JWT rotation\n2) Keep A11y contrast\n", "R")
+        self.assertEqual(reqs, [
+            {"id": "R1", "text": "Support JWT rotation"},
+            {"id": "R2", "text": "Keep A11y contrast"},
+        ])
+        reds = normalize_contract_items(["X1: Never drop legacy column"], "X")
+        self.assertEqual(reds, [{"id": "X1", "text": "Never drop legacy column"}])
+        cases = normalize_contract_items(["Expired token returns 401"], "C")
+        self.assertEqual(cases, [{"id": "C1", "text": "Expired token returns 401"}])
+
+        # Prompt injection across strict / balanced / autonomous
+        p_strict = build_orchestrator_prompt(
+            "Harden auth",
+            str(self.proj_dir),
+            self.store,
+            task_id="task-0001",
+            trust_mode="strict",
+            requirements=reqs,
+            redlines=reds,
+            acceptance_cases=cases,
+        )
+        self.assertIn("[Plan Approval]", p_strict)
+        self.assertIn('role: "review"', p_strict)
+        self.assertIn("orch_log_interaction", p_strict)
+        self.assertIn("[R1] Support JWT rotation", p_strict)
+        self.assertIn("[X1] Never drop legacy column", p_strict)
+        self.assertIn("[C1] Expired token returns 401", p_strict)
+
+        self.assertNotIn("[Plan Approval]", format_trust_and_audit_guidance("balanced"))
+        self.assertNotIn("[Plan Approval]", format_trust_and_audit_guidance("autonomous"))
+
+        p_bal = build_orchestrator_prompt("Goal bal", str(self.proj_dir), self.store, trust_mode="balanced")
+        self.assertIn("No Pre-Execution Pause", p_bal)
+        self.assertNotIn("Mandatory Pre-Execution Plan Gate", p_bal)
+        self.assertIn('role: "review"', p_bal)
+
+        p_auto = build_orchestrator_prompt("Goal auto", str(self.proj_dir), self.store, trust_mode="autonomous")
+        self.assertNotIn("Mandatory Pre-Execution Plan Gate", p_auto)
+        self.assertIn("orch_log_interaction", p_auto)
+
+        # Create structured contract task, bind running thread, and test clause state transitions
+        task = self.store.create_task(
+            str(self.proj_dir),
+            "Implement auth rotation",
+            trust_mode="strict",
+            requirements=["Support JWT rotation", "Preserve audit trail"],
+            redlines=["Do not weaken existing tests"],
+            acceptance_cases=["Expired key returns 401"],
+        )
+        self.store.update_task(task["id"], status="running", thread_id="root-thread-1")
+
+        # Initial: all pending
+        t0 = {c["id"]: c["status"] for c in build_clause_tracker(task, [])}
+        self.assertEqual(t0, {"R1": "pending", "R2": "pending", "X1": "pending", "C1": "pending"})
+
+        # Delegate R1 (auto-binds task_id & parent_thread_id from project's active running task!)
+        ev1 = self.store.log_interaction(
+            str(self.proj_dir),
+            "delegate",
+            "Assigned R1 & C1 to worker-auth",
+            worker_name="worker-auth",
+            worker_role="implementation",
+            worker_model="antigravity/claude-sonnet-5-5",
+            status="in_progress",
+            clause_ids=["R1", "C1"],
+            files=["auth/jwt.py"],
+        )
+        self.assertEqual(ev1["id"], "int-0001")
+        self.assertEqual(ev1["task_id"], task["id"])
+        self.assertEqual(ev1["parent_thread_id"], "root-thread-1")
+
+        evs = self.store.list_interactions(task_id=task["id"], ascending=True)
+        t1 = {c["id"]: c["status"] for c in build_clause_tracker(task, evs)}
+        self.assertEqual(t1["R1"], "in_progress")
+        self.assertEqual(t1["R2"], "pending")
+
+        # Rework on R1 -> flips R1 to attention
+        self.store.log_interaction(
+            str(self.proj_dir),
+            "rework",
+            "Missing clock skew leeway test for R1",
+            parent_thread_id="root-thread-1",
+            worker_name="worker-auth",
+            status="warn",
+            clause_ids=["R1"],
+        )
+        evs = self.store.list_interactions(task_id=task["id"], ascending=True)
+        t2 = {c["id"]: c["status"] for c in build_clause_tracker(task, evs)}
+        self.assertEqual(t2["R1"], "attention")
+
+        # Reviewer pass on R1, X1, C1 -> verified
+        self.store.log_interaction(
+            str(self.proj_dir),
+            "review",
+            "Read-only reviewer verified diff & tests against R1, X1, C1",
+            task_id=task["id"],
+            worker_name="reviewer",
+            worker_role="review",
+            worker_model="antigravity/claude-sonnet-5-5",
+            status="pass",
+            clause_ids=["R1", "X1", "C1"],
+            verification="pytest tests/test_auth.py: 12 passed",
+        )
+        evs = self.store.list_interactions(task_id=task["id"], ascending=True)
+        t3 = {c["id"]: c for c in build_clause_tracker(task, evs)}
+        self.assertEqual(t3["R1"]["status"], "verified")
+        self.assertEqual(t3["X1"]["status"], "verified")
+        self.assertEqual(t3["C1"]["status"], "verified")
+        self.assertEqual(t3["R1"]["workers"], ["worker-auth", "reviewer"])
+        self.assertEqual(t3["R2"]["status"], "pending")
+
+        # Verify v0.3 DB (with options_json on tasks, missing v0.4 columns & interactions table) migrates cleanly
+        v3_db = self.tmp_path / "v3_legacy.db"
+        conn = sqlite3.connect(str(v3_db))
+        conn.execute(
+            """
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                project_path TEXT NOT NULL,
+                title TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                priority TEXT NOT NULL DEFAULT 'P1',
+                status TEXT NOT NULL DEFAULT 'queued',
+                thread_id TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                options_json TEXT NOT NULL DEFAULT '[]',
+                worktree TEXT NOT NULL DEFAULT '',
+                branch TEXT NOT NULL DEFAULT '',
+                beads_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+        migrated_v3 = OrchestratorStore(db_path=v3_db)
+        mt = migrated_v3.create_task(
+            str(self.proj_dir),
+            "Migrated v0.3 DB task",
+            trust_mode="balanced",
+            requirements=["Verify v0.3 migration"],
+        )
+        self.assertEqual(mt["trust_mode"], "balanced")
+        self.assertEqual(mt["requirements"], [{"id": "R1", "text": "Verify v0.3 migration"}])
+        mi = migrated_v3.log_interaction(
+            str(self.proj_dir),
+            "plan",
+            "Planned migrated task",
+            task_id=mt["id"],
+            clause_ids=["R1"],
+        )
+        self.assertEqual(mi["id"], "int-0001")
+        self.assertEqual(migrated_v3.health_check()["interactions"], 1)
 
 
 if __name__ == "__main__":

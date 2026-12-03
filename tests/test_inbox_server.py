@@ -286,6 +286,196 @@ class TestInboxServer(unittest.TestCase):
         self.assertEqual(st_rm, 200)
         self.assertEqual(len(json.loads(raw_rm)["projects"]), 1)
 
+    def test_v04_trust_mode_contract_and_audit_endpoints(self) -> None:
+        # Subclass _FakeAdapter so parent + child worker threads are returned for /audit verification
+        class _MultiThreadAdapter(_FakeAdapter):
+            def list_all_threads(self, projects: list[dict]) -> tuple[list[dict], list[dict]]:
+                proj_path = projects[0]["path"] if projects else ""
+                return (
+                    [
+                        {
+                            "threadId": "aaaa1111-0000-0000-0000-000000000001",
+                            "projectId": "p1",
+                            "title": "Orchestrator Root",
+                            "link": "https://app.t3.codes/threads/env/aaaa1111",
+                            "status": "running",
+                            "model": "gemini-pro-orchestrator-neon",
+                            "parentThreadId": None,
+                            "updatedAt": "2026-12-03T10:00:00Z",
+                            "_projectName": "demo",
+                            "_projectPath": proj_path,
+                        },
+                        {
+                            "threadId": "bbbb2222-0000-0000-0000-000000000002",
+                            "projectId": "p1",
+                            "title": "Worker JWT Implementation",
+                            "link": "https://app.t3.codes/threads/env/bbbb2222",
+                            "status": "completed",
+                            "model": "claude-sonnet-5-5",
+                            "parentThreadId": "aaaa1111-0000-0000-0000-000000000001",
+                            "updatedAt": "2026-12-03T10:02:00Z",
+                            "_projectName": "demo",
+                            "_projectPath": proj_path,
+                        },
+                    ],
+                    [],
+                )
+
+            def show_thread(self, thread_id: str, messages: int = 10) -> dict:
+                if thread_id.startswith("bbbb2222"):
+                    return {
+                        "thread": {
+                            "threadId": thread_id,
+                            "title": "Worker JWT Implementation",
+                            "status": "completed",
+                            "model": "claude-sonnet-5-5",
+                            "branch": "feat/jwt",
+                            "pendingRequestCount": 0,
+                            "link": f"https://app.t3.codes/threads/env/{thread_id[:8]}",
+                        },
+                        "messages": [
+                            {"role": "user", "text": "Implement R1 JWT check"},
+                            {"role": "assistant", "text": "Done and passed pytest"},
+                        ],
+                    }
+                return super().show_thread(thread_id, messages=messages)
+
+            def start_thread(self, project: str, message: str, title: str | None = None, **kwargs) -> dict:
+                self.started.append((project, message, title, kwargs))
+                return {"threadId": "aaaa1111-0000-0000-0000-000000000001"}
+
+        self.server.adapter = _MultiThreadAdapter()  # type: ignore[assignment]
+        self.server.invalidate_cache()
+        auth_hdr = {"Authorization": "Bearer secret-token-123"}
+
+        # HTML includes new audit & trust elements and has zero innerHTML
+        st_html, _, html_text = self._req("/")
+        self.assertEqual(st_html, 200)
+        self.assertIn("auditModal", html_text)
+        self.assertIn("setTrustMode", html_text)
+        self.assertNotIn("innerHTML", html_text)
+
+        # Default trustMode exposed in overview & validated on /api/settings
+        st_ov, _, raw_ov = self._req("/inbox/api/overview", headers=auth_hdr)
+        self.assertEqual(st_ov, 200)
+        self.assertEqual(json.loads(raw_ov)["trustMode"], "strict")
+
+        st_bad_trust, _, _ = self._req(
+            "/inbox/api/settings",
+            method="POST",
+            body={"trustMode": "bogus"},
+            headers=auth_hdr,
+        )
+        self.assertEqual(st_bad_trust, 400)
+
+        st_bal, _, raw_bal = self._req(
+            "/inbox/api/settings",
+            method="POST",
+            body={"trustMode": "balanced"},
+            headers=auth_hdr,
+        )
+        self.assertEqual(st_bal, 200)
+        self.assertEqual(json.loads(raw_bal)["trustMode"], "balanced")
+
+        # Create + dispatch structured contract task with strict override
+        st_task, _, raw_task = self._req(
+            "/inbox/api/tasks",
+            method="POST",
+            body={
+                "project": "demo",
+                "goal": "Upgrade auth middleware",
+                "trustMode": "strict",
+                "requirements": "Keep backward compatibility\nAdd rate limit header",
+                "redlines": ["Do not skip auth tests"],
+                "acceptanceCases": ["Missing header returns 401"],
+                "dispatchNow": True,
+                "orchestrator": True,
+            },
+            headers=auth_hdr,
+        )
+        self.assertEqual(st_task, 200)
+        task_obj = json.loads(raw_task)["task"]
+        task_id = task_obj["id"]
+        dispatched_prompt = self.server.adapter.started[-1][1]  # type: ignore[attr-defined]
+        self.assertIn("[R1] Keep backward compatibility", dispatched_prompt)
+        self.assertIn("[R2] Add rate limit header", dispatched_prompt)
+        self.assertIn("[X1] Do not skip auth tests", dispatched_prompt)
+        self.assertIn("[C1] Missing header returns 401", dispatched_prompt)
+        self.assertIn("[Plan Approval]", dispatched_prompt)
+
+        # Log interactions (delegate + rework + review) via POST /api/interactions
+        for payload in (
+            {
+                "taskId": task_id,
+                "workerName": "worker-jwt",
+                "workerRole": "implementation",
+                "workerModel": "antigravity/claude-sonnet-5-5",
+                "kind": "delegate",
+                "status": "in_progress",
+                "clauseIds": ["R1", "C1"],
+                "summary": "Dispatched backward compatibility & 401 handler",
+                "files": ["auth/middleware.py"],
+            },
+            {
+                "taskId": task_id,
+                "workerName": "worker-jwt",
+                "kind": "rework",
+                "status": "warn",
+                "clauseIds": ["R2"],
+                "summary": "Missing X-RateLimit-Remaining header",
+            },
+            {
+                "taskId": task_id,
+                "workerName": "reviewer",
+                "workerRole": "review",
+                "workerModel": "antigravity/claude-sonnet-5-5",
+                "kind": "review",
+                "status": "pass",
+                "clauseIds": ["R1", "X1", "C1"],
+                "summary": "Verified diff and full unit suite",
+                "verification": "unittest: 16 passed",
+            },
+        ):
+            st_i, _, _ = self._req("/inbox/api/interactions", method="POST", body=payload, headers=auth_hdr)
+            self.assertEqual(st_i, 200)
+
+        st_li, _, raw_li = self._req(
+            f"/inbox/api/interactions?task_id={task_id}",
+            headers=auth_hdr,
+        )
+        self.assertEqual(st_li, 200)
+        self.assertEqual(len(json.loads(raw_li)["interactions"]), 3)
+
+        # Verify task audit endpoint
+        st_aud_t, _, raw_aud_t = self._req(
+            f"/inbox/api/tasks/{task_id}/audit?messages=5",
+            headers=auth_hdr,
+        )
+        self.assertEqual(st_aud_t, 200)
+        aud_t = json.loads(raw_aud_t)
+        self.assertEqual(aud_t["effectiveTrustMode"], "strict")
+        clause_map = {c["id"]: c["status"] for c in aud_t["clauses"]}
+        self.assertEqual(clause_map, {
+            "R1": "verified",
+            "R2": "attention",
+            "X1": "verified",
+            "C1": "verified",
+        })
+        self.assertEqual(len(aud_t["timeline"]), 3)
+        roles = [tc["role"] for tc in aud_t["threadConversations"]]
+        self.assertEqual(roles, ["orchestrator", "worker"])
+        self.assertEqual(aud_t["threadConversations"][1]["thread"]["title"], "Worker JWT Implementation")
+
+        # Verify thread audit endpoint matches before `/api/threads/<tid>`
+        st_aud_th, _, raw_aud_th = self._req(
+            "/inbox/api/threads/aaaa1111-0000-0000-0000-000000000001/audit?messages=5",
+            headers=auth_hdr,
+        )
+        self.assertEqual(st_aud_th, 200)
+        aud_th = json.loads(raw_aud_th)
+        self.assertEqual(aud_th["task"]["id"], task_id)
+        self.assertEqual(len(aud_th["threadConversations"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

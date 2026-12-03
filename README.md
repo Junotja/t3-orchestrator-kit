@@ -23,11 +23,11 @@ t3-orchestrator-kit/
 ├── t3_orch/
 │   ├── config.py                 # 配置、项目注册与跨平台路径处理 (~/.t3-orchestrator/config.json)
 │   ├── t3_adapter.py             # 唯一防腐层：封装官方 `t3 --json` 契约、链接解析与 `doctor` 自检
-│   ├── store.py                  # 跨平台文件锁 (fcntl/msvcrt) + SQLite (tasks/escalations/decisions) + decisions.md
+│   ├── store.py                  # 跨平台文件锁 (fcntl/msvcrt) + SQLite (tasks/escalations/decisions/interactions)
 │   ├── beads_adapter.py          # 可选 Beads (`bd`) 任务依赖图适配（未安装时优雅降级）
-│   ├── gate_mcp.py               # 6 个统筹裁决与升级 MCP 工具
-│   ├── cli.py                    # `t3ctl`（含 `task` 队列与 `gate` CLI 双通道）
-│   └── inbox_server.py           # 同域 `/inbox` HTTP 审批服务与 JSON API
+│   ├── gate_mcp.py               # 8 个统筹裁决、交互审计与升级 MCP 工具
+│   ├── cli.py                    # `t3ctl`（含 `task` / `gate` / `trust` / `audit` / `model`）
+│   └── inbox_server.py           # 同域 `/inbox` HTTP 审批与交互审计 API 服务
 ├── web/index.html                # 自包含暗色响应式 `/inbox` 前端（无构建步骤）
 ├── templates/                    # POLICY.md / WORKFLOW.md / ORCHESTRATOR_SKILL.md / decisions.md
 ├── deploy/                       # Caddyfile / nginx.conf / macOS launchd / Windows Task Scheduler
@@ -100,20 +100,25 @@ t3ctl tree --all                  # 树形查看 统筹 -> 子Agent 委派关系
 t3ctl show 1b8dca                 # 查看最近消息（自动折叠超 6 行代码块，加 --raw 看全文）
 t3ctl watch 1b8dca                # 增量盯屏状态变化与新消息（Ctrl+C 退出）
 
-# 任务池 & 统筹启动
-t3ctl task add "重构鉴权并补测试" --project myproj --priority P0
+# 任务池 & 统筹启动（支持可追踪目标契约 R1/X1/C1 与信任模式）
+t3ctl task add "重构鉴权并补测试" --project myproj --priority P0 \
+  --trust strict --req "保持旧 Token 兼容" --redline "禁止放宽已有测试断言" --case "空 Token 返回 401"
 t3ctl task ls
 t3ctl task dispatch task-0001     # 派发并自动绑定 thread_id
 t3ctl run "修复导出接口超时" --project myproj   # 一步创建任务并派给统筹
+t3ctl audit task-0001             # 查看条款追踪、人话交互战报与父子线程消息
 
 # 拍板与账本
 t3ctl pending                     # 待我拍板：Tier-2 升级卡片 + 原生 pendingRequestCount 兜底
 t3ctl reply esc-0001 A --note "按推荐方案继续"   # 拍板并自动唤醒原统筹线程
 t3ctl decisions                   # 查看已沉淀的 Tier-1 / Tier-2 决策账本
+t3ctl trust show                  # 查看当前全局信任模式 (strict/balanced/autonomous)
+t3ctl trust set balanced          # 切换全局默认信任模式
 t3ctl doctor                      # 升级 T3 Code 后 5 秒契约冒烟自检
 
-# 双通道 Gate CLI（给未挂载 MCP 的 Agent 调用）
+# 双通道 Gate & Audit CLI（给未挂载 MCP 的 Agent 调用）
 t3ctl gate policy --project myproj
+t3ctl gate log --project myproj --task task-0001 --kind delegate --worker worker-api --clause R1 --summary "派单实现 Token 兼容层"
 t3ctl gate decision --project myproj --topic "缓存策略" --choice "沿用本地内存" --rationale "单机部署无需 Redis"
 t3ctl gate escalate --project myproj --title "是否删除旧表" --summary "确认无历史查询依赖后删除" --option "A:先重命名归档" --option "B:直接删除" --recommended A
 
@@ -135,6 +140,21 @@ t3ctl model set-worker --mode project_default
    - `project_default`（默认）：指令统筹先读 `t3_project_read` 获取项目 `defaultModelSelection` 并显式传入 `delegate_task.target`；
    - `explicit`（最稳）：向统筹注入精确的 `delegate_task.target` JSON（无选项时显式传 `"options": {}` 清空继承的思考深度）；
    - `inherit`：子 Agent 直接继承统筹模型。
+
+---
+
+## 信任门禁与「交互审计」闭环（v0.4）
+
+针对初次使用多 Agent 时“**看不懂底层琐碎对话、又不敢盲信统筹总结**”的问题，平台内置了三项自动化机制（无需每次手动重写复杂提示词）：
+1. **三档信任模式（`trust_mode`，默认 `strict`）**：可在「⚙ 设置」、`t3ctl trust set` 或单任务覆盖配置：
+   - **`strict`（新手高保真）**：派发改代码的 Worker 前，强制通过 `/inbox` 弹出 `[Plan Approval]` 拆解确认卡；完工前强制新派**独立只读 Reviewer Worker** 对照条款查 Diff 与测试；末尾输出需求追踪表与假设清单；
+   - **`balanced`（平衡模式）**：不阻塞动工，但仍强制记录交互战报并做独立 Reviewer 复核；
+   - **`autonomous`（巡航模式）**：仅在 Tier-2 硬门禁时打扰，保留轻量交互战报。
+2. **可追踪目标契约（`R1 / X1 / C1`）**：在「+ 新建任务」或 `t3ctl task add --req / --redline / --case` 填写几行要求、红线与用例，系统自动编号并在整个派单与审查链路强制挂钩追踪。
+3. **`/inbox` 一屏交互审计**：点击任意任务或统筹根线程的「**交互审计**」（或终端执行 `t3ctl audit <id>`），同时查看：
+   - **目标条款追踪**：每条 `R1/X1/C1` 的认领 Worker、状态（`待开始 / 推进中 / 需关注 / 已验证`）与核验结果；
+   - **人话交互战报时间线**：聚合 `orch_log_interaction` / `t3ctl gate log` 记录的拆解计划、派单、打回返工、独立 Reviewer 审查、验收放行、自主假设与人类拍板；
+   - **父子线程原始对话**：同屏拉取统筹父线程与全部子 Worker 线程的实时消息作为兜底交叉验证。
 
 ---
 
